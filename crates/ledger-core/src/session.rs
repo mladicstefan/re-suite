@@ -12,7 +12,8 @@ use std::num::NonZeroU32;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Body, EvidenceId, EvidenceKind, HttpExchange, ToolRef, url_host_and_path};
+use crate::source_tree::ModulePath;
+use crate::{Body, EvidenceId, EvidenceKind, HttpExchange, SourceTree, ToolRef, url_host_and_path};
 
 /// An address as the browser reported it, such as a URL. Never empty.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -45,7 +46,7 @@ impl TryFrom<String> for Address {
 }
 
 /// One call on the stack that sent a request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Frame {
     /// The script's address. A script written inside a page has the page's address.
     pub script: Address,
@@ -88,6 +89,26 @@ impl Frame {
         }
         (column == self.column.get()).then_some(source.len())
     }
+}
+
+/// Where one call on a recorded stack is in the code recovered from its script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place<'a> {
+    /// The session holds no script from the call's address.
+    NoScript,
+    /// It holds this many, as a page's inline scripts all have the page's address, so
+    /// which one the call is in is not known.
+    Several(usize),
+    /// The call's script, whose source is not at hand.
+    NoSource(&'a EvidenceId),
+    /// The call's line and column are not in the script's source.
+    OffSource(&'a EvidenceId),
+    /// The call is at this byte of the script, and no tree recovered from it is at hand.
+    NoTree(&'a EvidenceId, usize),
+    /// The tree's modules leave this byte out, as a bundler's runtime is left out.
+    NoModule(&'a EvidenceId, usize),
+    /// The module that this byte of the script went into.
+    Module(&'a EvidenceId, usize, &'a ModulePath),
 }
 
 /// One request the session sent: in a [`Session`] the exchange is the id of its
@@ -426,6 +447,48 @@ impl Session {
         &self.sockets
     }
 
+    /// The sources of the scripts parsed from `address`, each once, in id order.
+    #[must_use]
+    pub fn sources_at(&self, address: &Address) -> Vec<&EvidenceId> {
+        let mut sources: Vec<&EvidenceId> = (self.scripts.iter())
+            .filter(|script| script.address == *address)
+            .map(|script| &script.source)
+            .collect();
+        sources.dedup();
+        sources
+    }
+
+    /// Where the call `frame` of one of this session's requests is in the code
+    /// recovered from its script: the script parsed from its address, the byte its
+    /// line and column name in `source` of that script, and the module of `tree` of
+    /// that script that the byte went into.
+    #[must_use]
+    pub fn place<'a>(
+        &'a self,
+        frame: &Frame,
+        source: impl FnOnce(&EvidenceId) -> Option<&'a str>,
+        tree: impl FnOnce(&EvidenceId) -> Option<&'a SourceTree>,
+    ) -> Place<'a> {
+        let script = match self.sources_at(&frame.script)[..] {
+            [] => return Place::NoScript,
+            [script] => script,
+            ref several => return Place::Several(several.len()),
+        };
+        let Some(text) = source(script) else {
+            return Place::NoSource(script);
+        };
+        let Some(offset) = frame.offset_in(text) else {
+            return Place::OffSource(script);
+        };
+        let Some(tree) = tree(script).filter(|tree| tree.script() == script) else {
+            return Place::NoTree(script, offset);
+        };
+        match tree.module_at(u64::try_from(offset).unwrap_or(u64::MAX)) {
+            Some((path, _)) => Place::Module(script, offset, path),
+            None => Place::NoModule(script, offset),
+        }
+    }
+
     /// Every piece of evidence the record names, with the kind it is stored as: each
     /// exchange as `http_exchange`, each script's source as `artifact`, each socket as `socket`.
     pub fn named(&self) -> impl Iterator<Item = (&EvidenceId, EvidenceKind)> {
@@ -581,6 +644,7 @@ fn approves(header: &Header, host: &str) -> bool {
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+    use std::collections::BTreeMap;
 
     /// A session as a capture tool writes it: the script line comes after the request
     /// it sent, and the last two exchanges are written out of order.
@@ -836,6 +900,93 @@ mod tests {
                 Ok(None),
             ]
         );
+    }
+
+    #[test]
+    fn a_call_is_placed_in_the_module_its_byte_went_into() -> Result<(), String> {
+        use crate::source_tree::{Module, Split};
+        let app = "function load(){fetch('/api/cart')}\nload();";
+        let script = |address: &str, source: &str| {
+            format!(r#"{{"script": {{"address": "{address}", "source": "{source}"}}}}"#)
+        };
+        let first = CAPTURE.lines().next().unwrap_or_default();
+        let file = [
+            first.to_owned(),
+            script("https://shop.example/app.js", &app.replace('\n', "\\n")),
+            script("https://shop.example/", "fetch('/a')"),
+            script("https://shop.example/", "fetch('/b')"),
+        ]
+        .join("\n");
+        let session = Session::from_capture(file.as_bytes())?.session;
+        let id = EvidenceId::of(app.as_bytes());
+        // The function is one module; the call of it on the second line is in none.
+        let module = Module {
+            source: EvidenceId::of(b"a"),
+            ranges: std::iter::once(0..35).collect(),
+        };
+        let modules = BTreeMap::from([(ModulePath::new("src/a.js")?, module)]);
+        let tool = ToolRef {
+            id: "wakaru".into(),
+            version: "1.17.0".into(),
+        };
+        let tree = SourceTree::new(
+            tool,
+            id.clone(),
+            "unknown".into(),
+            Split::Structural,
+            modules,
+        )?;
+        let other = SourceTree::new(
+            tree.tool().clone(),
+            EvidenceId::of(b"another script"),
+            "unknown".into(),
+            Split::Structural,
+            tree.modules().clone(),
+        )?;
+        let frame = |address: &str, line: u32, column: u32| {
+            Ok::<_, String>(Frame {
+                script: Address::new(address)?,
+                line: NonZeroU32::new(line).ok_or("line 0")?,
+                column: NonZeroU32::new(column).ok_or("column 0")?,
+                function: String::new(),
+            })
+        };
+        let app_js = "https://shop.example/app.js";
+        let placed = |frame: &Frame, source: bool, tree: Option<&SourceTree>| {
+            let place = session.place(frame, |_| source.then_some(app), |_| tree);
+            format!("{place:?}")
+        };
+        let found = [
+            placed(
+                &frame("https://shop.example/other.js", 1, 1)?,
+                true,
+                Some(&tree),
+            ),
+            placed(&frame("https://shop.example/", 1, 1)?, true, Some(&tree)),
+            placed(&frame(app_js, 1, 17)?, false, Some(&tree)),
+            placed(&frame(app_js, 9, 1)?, true, Some(&tree)),
+            placed(&frame(app_js, 1, u32::MAX)?, true, Some(&tree)),
+            placed(&frame(app_js, 1, 17)?, true, None),
+            placed(&frame(app_js, 1, 17)?, true, Some(&other)),
+            placed(&frame(app_js, 2, 1)?, true, Some(&tree)),
+            placed(&frame(app_js, 1, 17)?, true, Some(&tree)),
+        ];
+        let id = id.as_str();
+        assert_eq!(
+            found,
+            [
+                "NoScript".to_owned(),
+                "Several(2)".to_owned(),
+                format!("NoSource(EvidenceId(\"{id}\"))"),
+                format!("OffSource(EvidenceId(\"{id}\"))"),
+                format!("OffSource(EvidenceId(\"{id}\"))"),
+                format!("NoTree(EvidenceId(\"{id}\"), 16)"),
+                format!("NoTree(EvidenceId(\"{id}\"), 16)"),
+                format!("NoModule(EvidenceId(\"{id}\"), 36)"),
+                format!("Module(EvidenceId(\"{id}\"), 16, ModulePath(\"src/a.js\"))"),
+            ]
+        );
+        Ok(())
     }
 
     #[test]

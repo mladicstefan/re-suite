@@ -2,6 +2,8 @@
 //! Handlers stay thin: parse, hand the blocking work to `tools` and outside programs
 //! to `runner`, reply.
 
+#[cfg(test)]
+mod chain;
 mod playbooks;
 mod runner;
 mod tools;

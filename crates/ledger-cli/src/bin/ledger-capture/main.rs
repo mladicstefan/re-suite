@@ -5,15 +5,13 @@
 //! Only a person at a terminal can take a capture: the tool asks them to type a name
 //! before it reads or sends anything. The server and its agents cannot.
 
-mod browser;
-mod web;
-
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, IsTerminal as _};
 use std::path::PathBuf;
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use clap::Parser;
+use ledger_cli::{gate, web};
 use ledger_core::{Capture, Observed};
 
 #[derive(Parser)]
@@ -66,26 +64,6 @@ fn seen(text: &str) -> Result<(String, Observed), String> {
         }
         _ => Err(wrong()),
     }
-}
-
-/// The one question every capture asks: the person types `expected` to go ahead.
-/// `answer` is `None` when nobody is at a terminal to be asked; `nothing` says what
-/// was then not done.
-fn gate(
-    answer: Option<impl FnOnce(&str) -> std::io::Result<String>>,
-    question: &str,
-    expected: &str,
-    named: &str,
-    nothing: &str,
-) -> anyhow::Result<()> {
-    let Some(answer) = answer else {
-        bail!("a live capture is taken by a person at a terminal, and this is not one; {nothing}");
-    };
-    ensure!(
-        answer(question)?.trim() == expected,
-        "that is not {named}; {nothing}"
-    );
-    Ok(())
 }
 
 /// Takes the capture once `answer` gives the process's name, and returns what to tell the person.

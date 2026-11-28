@@ -1033,6 +1033,7 @@ dependencies = [
  "anyhow",
  "insta",
  "ledger-checkers",
+ "ledger-cli",
  "ledger-core",
  "ledger-os",
  "ledger-store",

@@ -1,0 +1,44 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+ask about=trace subject=GET shop.example/api/cart/{id}
+seq 12
+trace of `GET shop.example/api/cart/{id}`: 3 requests with 2 stacks
+named by no session: 1 of the 4 captures, so nothing recorded what sent them; add the session they were captured in with add_evidence kind=session
+stack 1: 2 requests, first request 2 of session 611d109cd487
+  get  https://shop.example/app.js:1:24  src/cart.js in <ledger>.sources/25d78e4f6ca7e70ab2a60238a5f3bb94477e1196935981a2243a68e8e997b960/src/cart.js  `fetch("/api/cart/"+e)}function show(){ge…`
+  show  https://shop.example/app.js:1:62  src/show.js in <ledger>.sources/25d78e4f6ca7e70ab2a60238a5f3bb94477e1196935981a2243a68e8e997b960/src/show.js  `get(1)}`
+  (top level)  https://shop.example/app.js:2:1  in no module of tree 25d78e4f6ca7: code the tool kept out of every module, such as a bundler's runtime  `show();`
+stack 2: 1 request, first request 4 of session 611d109cd487
+  send xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…  https://shop.example/vendor.js:1:3  no source tree yet: add_evidence kind=source_tree tool=wakaru inputs=["5bb70ca01f17"]  `post("/api/cart/"+n)`
+  onclick  https://shop.example/:4:9  no script from this address is in the session: only the person can capture it, with playbook 1
+  get  https://shop.example/app.js:9:1  this line and column are not in script 0dec331f5566
+  get  https://shop.example/app.js:1:4294967295  this line and column are not in script 0dec331f5566
+end
+next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+
+ask about=trace subject=GET shop.example/
+seq 12
+trace of `GET shop.example/`: 1 request with 1 stack
+stack 1: 1 request, first request 1 of session 611d109cd487
+  no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect
+end
+next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+
+ask about=trace subject=<the page's capture>
+seq 12
+trace of capture e5ac218a6d3b: 1 request with 1 stack
+stack 1: 1 request, first request 1 of session 611d109cd487
+  no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect
+end
+next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+
+ask about=trace subject=25d78e4f6ca7
+evidence_not_a_capture [25d78e4f6ca7]: about=trace with an id traces one captured exchange, and this is not one. Next: Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.
+
+ask about=trace subject=/api/cart/{id}
+endpoint_malformed [/api/cart/{id}]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again.
+
+ask about=trace
+argument_missing [subject]: about=trace needs `subject`. Next: Call ask again with that argument.

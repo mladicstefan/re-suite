@@ -180,6 +180,16 @@ Every new `ClaimKind` variant needs all four, in the same change:
   session, never fetched.
 - A real host's name is given at run time only. Tests serve their own site on
   loopback, and no file in the repository names a real target.
+- The browser capture is also `ledger-cli`'s library, so that the server's
+  whole-chain test (`ledger-mcp`'s `chain.rs`) captures a page on loopback the way
+  the tool's own test does, by passing the answer. `ledger-mcp` takes it as a
+  dev-dependency only; the server never links it and never starts a browser.
+
+## One place says where a recorded call is
+- `Session::place` turns a call of a recorded stack into the script parsed from its
+  address, the byte its line and column name in that script's source, and the module
+  of the script's tree that holds the byte, or says which of these is missing. The
+  trace (`ask about=trace`) goes through it. Never place a call a second way.
 
 ## Playbooks
 - A playbook is a file in `playbooks/` and one row in `ledger-mcp`'s

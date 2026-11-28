@@ -21,4 +21,5 @@ workspace = true
 
 [dev-dependencies]
 insta = "1.49.0"
+ledger-cli = { path = "../ledger-cli" }
 tempfile = "3.27.0"

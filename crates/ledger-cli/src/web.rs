@@ -42,16 +42,16 @@ pub struct Args {
     /// A host you approve, as an address writes it: `example.com`, or `127.0.0.1:8080`
     /// with its port. Give one for each host; a request to any other is refused.
     #[arg(long = "host", required = true, value_parser = host)]
-    hosts: Vec<String>,
+    pub hosts: Vec<String>,
     /// Open a window and use the site yourself; the capture ends when you close it.
     /// Without it, each address is loaded until the page settles.
     #[arg(long)]
-    headed: bool,
+    pub headed: bool,
     /// The file to write. It must not exist yet.
-    out: PathBuf,
+    pub out: PathBuf,
     /// The addresses to load, each on a host you approve.
     #[arg(required = true)]
-    addresses: Vec<String>,
+    pub addresses: Vec<String>,
 }
 
 fn host(text: &str) -> Result<String, String> {
@@ -67,6 +67,10 @@ fn host(text: &str) -> Result<String, String> {
 
 /// Captures the session once `answer` gives the first host, and returns what to tell
 /// the person. `answer` is `None` when nobody is at a terminal to be asked.
+///
+/// # Errors
+/// An address is on a host not approved, the file exists, nobody answers or the
+/// answer is wrong, the browser fails, or what it recorded does not read back.
 pub fn capture(
     args: &Args,
     answer: Option<impl FnOnce(&str) -> std::io::Result<String>>,

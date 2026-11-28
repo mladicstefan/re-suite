@@ -17,7 +17,7 @@ use ledger_checkers::{
 };
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
-use ledger_core::session::{Direction, Script, Socket, SourceMap};
+use ledger_core::session::{Direction, Frame, Place, Script, Socket, SourceMap};
 use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
@@ -35,6 +35,15 @@ use crate::runner::{self, Adapter, RIZIN};
 pub const PAGE: usize = 50;
 /// Characters of an id shown to agents. Any unique prefix is accepted back.
 const SHORT: usize = 12;
+/// Stacks on a page of `ask about=trace`; each takes a line per call.
+const STACKS: usize = 5;
+/// Calls of a stack shown, innermost first, before the rest are counted.
+const CALLS: usize = 8;
+/// Characters of a script shown where a call is: a module is laid out anew, so this is
+/// how the call is found in it.
+const AT_CALL: usize = 40;
+/// Characters of a function's name shown, as the browser recorded it.
+const FUNCTION: usize = 60;
 /// Longest sentence shown in a row.
 const SENTENCE: usize = 160;
 /// Verdicts and premises listed by `explain` before it summarises the rest.
@@ -490,21 +499,10 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
     }
     // A claim about snapshots or binaries has no endpoint, and no capture is about it.
     if let Some(endpoint) = endpoint_of(&claim.kind).and_then(|e| Endpoint::parse(e).ok()) {
-        let snapshot = store.snapshot();
-        let mut cursor: Option<String> = None;
-        loop {
-            let chunk = store.http_evidence(cursor.as_deref(), 500)?;
-            for (id, line) in &chunk {
-                let capture = capture_for(store, &snapshot.ledger, &endpoint, id, line)?;
-                if capture.is_some_and(|exchange| is_about(&claim.kind, &exchange)) {
-                    about.push(id.clone());
-                }
-            }
-            match chunk.last() {
-                Some((id, _)) if chunk.len() == 500 => cursor = Some(id.clone()),
-                _ => break,
-            }
-        }
+        let ledger = &store.snapshot().ledger;
+        about.extend(captures_where(store, ledger, &endpoint, |e| {
+            is_about(&claim.kind, e)
+        })?);
     }
     let found = about.len();
     let mut out = propose(store, claim, &about)?;
@@ -512,6 +510,30 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         out.push_str("\nno capture in this ledger is about this claim");
     }
     Ok(out)
+}
+
+/// The ids of the indexed captures of `endpoint` that `keep` keeps, in id order. The
+/// index rules out what it can; the rest is read from the store.
+fn captures_where(
+    store: &Store,
+    ledger: &Ledger,
+    endpoint: &Endpoint<'_>,
+    keep: impl Fn(&HttpExchange) -> bool,
+) -> Result<Vec<String>, Rejection> {
+    let (mut found, mut cursor) = (Vec::new(), None::<String>);
+    loop {
+        let chunk = store.http_evidence(cursor.as_deref(), 500)?;
+        for (id, line) in &chunk {
+            let capture = capture_for(store, ledger, endpoint, id, line)?;
+            if capture.is_some_and(|exchange| keep(&exchange)) {
+                found.push(id.clone());
+            }
+        }
+        match chunk.last() {
+            Some((id, _)) if chunk.len() == 500 => cursor = Some(id.clone()),
+            _ => return Ok(found),
+        }
+    }
 }
 
 /// An indexed capture as `endpoint` needs it to say whether the capture belongs to it:
@@ -569,6 +591,9 @@ pub enum About {
     /// What changed from one session to a later one: endpoints, scripts and their
     /// modules, technology versions. Needs `subject`.
     Changes,
+    /// Which code sent the requests of an endpoint, or of one capture given by id:
+    /// needs `subject`. Each call stack once, most requests first.
+    Trace,
 }
 
 /// Whether a claim belongs in the list being asked for.
@@ -622,6 +647,10 @@ pub fn ask(
         About::OnHold => Box::new(|_, _, status| status == Status::Blocked),
         About::Uncovered => return uncovered(store, &snapshot, after),
         About::Changes => return changes(store, &snapshot, subject, after),
+        About::Trace => {
+            let subject = subject.ok_or_else(|| needs("trace", "subject"))?;
+            return trace(store, &snapshot, subject, after);
+        }
         About::Affected => {
             let id = find_claim(ledger, claim.ok_or_else(|| needs("affected", "claim"))?)?;
             let affected: BTreeSet<&ClaimId> = ledger.dependents(&id).into_iter().collect();
@@ -1348,6 +1377,313 @@ fn captures_of(
         _ => out.push_str("end"),
     }
     Ok(stamp(snapshot, &out))
+}
+
+/// The requests that one call stack sent, of those traced.
+struct Traced<'s> {
+    stack: &'s [Frame],
+    /// The session, by its place in the list, and the request in it that came first.
+    session: usize,
+    request: usize,
+    requests: usize,
+}
+
+/// The captures `subject` names, by id, and how the reply calls them: the captures of
+/// an endpoint, or the one capture whose id it is.
+fn traced(
+    store: &Store,
+    ledger: &Ledger,
+    subject: &str,
+) -> Result<(BTreeSet<String>, String), Rejection> {
+    if subject.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let id = only(ledger.evidence_starting(subject), subject, unknown_evidence)?;
+        if ledger.evidence_kind(id) != Some(EvidenceKind::HttpExchange) {
+            return Err(reject(
+                "evidence_not_a_capture",
+                subject,
+                "about=trace with an id traces one captured exchange, and this is not one.",
+                "Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.",
+            ));
+        }
+        let title = format!("capture {}", short(id.as_str()));
+        return Ok((BTreeSet::from([id.to_string()]), title));
+    }
+    let endpoint = Endpoint::parse(subject).map_err(|why| {
+        reject(
+            "endpoint_malformed",
+            subject,
+            format!("{why}."),
+            "Write the subject as an endpoint and ask again.",
+        )
+    })?;
+    let found = captures_where(store, ledger, &endpoint, |e| endpoint.matches(e))?;
+    let title = format!("`{}`", cut(subject, SHOWN_ENDPOINT));
+    Ok((found.into_iter().collect(), title))
+}
+
+/// Each distinct stack that sent a request of `wanted`, most requests first, and the
+/// captures of `wanted` that some session names.
+fn stacks<'s>(
+    sessions: &'s [(&EvidenceId, Session)],
+    wanted: &BTreeSet<String>,
+) -> (Vec<Traced<'s>>, BTreeSet<&'s str>) {
+    let mut groups: BTreeMap<&[Frame], Traced<'s>> = BTreeMap::new();
+    let mut named = BTreeSet::new();
+    for (at, (_, record)) in sessions.iter().enumerate() {
+        let sent = record.exchanges().iter().enumerate();
+        for (n, sent) in sent.filter(|(_, sent)| wanted.contains(sent.exchange.as_str())) {
+            named.insert(sent.exchange.as_str());
+            let group = groups.entry(&sent.stack).or_insert(Traced {
+                stack: &sent.stack,
+                session: at,
+                request: n,
+                requests: 0,
+            });
+            group.requests += 1;
+        }
+    }
+    let mut order: Vec<Traced<'s>> = groups.into_values().collect();
+    order.sort_by_key(|t| (Reverse(t.requests), t.session, t.request));
+    (order, named)
+}
+
+/// The sources of the scripts a page of stacks calls into, and the tree recovered from
+/// each with the directory its files are in, while they are there; each read once.
+#[derive(Default)]
+struct Scripts {
+    sources: BTreeMap<EvidenceId, String>,
+    trees: BTreeMap<EvidenceId, (EvidenceId, SourceTree, Option<std::path::PathBuf>)>,
+}
+
+impl Scripts {
+    fn load(
+        store: &Store,
+        ledger: &Ledger,
+        sessions: &[(&EvidenceId, Session)],
+        page: &[&Traced<'_>],
+    ) -> Result<Self, Rejection> {
+        let recovered = recovered(ledger);
+        let mut scripts = Self::default();
+        for traced in page {
+            let record = &sessions[traced.session].1;
+            for frame in traced.stack.iter().take(CALLS) {
+                for script in record.sources_at(&frame.script) {
+                    if scripts.sources.contains_key(script) {
+                        continue;
+                    }
+                    let text = store.evidence(script)?;
+                    // A source that is not text is placed nowhere, as a missing one is.
+                    let text = text.and_then(|t| String::from_utf8(t.to_vec()).ok());
+                    scripts.sources.extend(text.map(|t| (script.clone(), t)));
+                    let Some(&tree) = recovered.get(script) else {
+                        continue;
+                    };
+                    let record = store.evidence(tree)?;
+                    let Some(read) = record.and_then(|r| SourceTree::read(&r).ok()) else {
+                        continue;
+                    };
+                    let dir = ledger_os::absolute(&store.sources_dir().join(tree.as_str())).ok();
+                    scripts
+                        .trees
+                        .insert(script.clone(), (tree.clone(), read, dir));
+                }
+            }
+        }
+        Ok(scripts)
+    }
+
+    /// One call, on one line: its function, where it is in its script, the module that
+    /// holds it with the file to read, or what is missing and the call that adds it,
+    /// and the script's text at the call.
+    fn row(&self, record: &Session, frame: &Frame) -> String {
+        let place = record.place(
+            frame,
+            |id| self.sources.get(id).map(String::as_str),
+            |id| self.trees.get(id).map(|(_, tree, _)| tree),
+        );
+        let wakaru = |script: &EvidenceId| {
+            format!(
+                "add_evidence kind=source_tree tool=wakaru inputs=[\"{}\"]",
+                short(script.as_str())
+            )
+        };
+        let tree = |script: &EvidenceId| self.trees.get(script);
+        let (at, found) = match place {
+            Place::NoScript => (
+                None,
+                "no script from this address is in the session: only the person can capture it, with playbook 1".into(),
+            ),
+            Place::Several(n) => (
+                None,
+                format!(
+                    "{n} scripts in the session have this address, as a page's inline scripts have the page's, so which one ran is not known"
+                ),
+            ),
+            Place::NoSource(script) => (
+                None,
+                format!(
+                    "script {} is not in this ledger: add the session again with add_evidence kind=session",
+                    short(script.as_str())
+                ),
+            ),
+            Place::OffSource(script) => (
+                None,
+                format!(
+                    "this line and column are not in script {}",
+                    short(script.as_str())
+                ),
+            ),
+            Place::NoTree(script, at) => (
+                Some((script, at)),
+                format!("no source tree yet: {}", wakaru(script)),
+            ),
+            Place::NoModule(script, at) => {
+                let id = tree(script).map_or("", |(id, ..)| short(id.as_str()));
+                (
+                    Some((script, at)),
+                    format!(
+                        "in no module of tree {id}: code the tool kept out of every module, such as a bundler's runtime"
+                    ),
+                )
+            }
+            Place::Module(script, at, path) => {
+                let path = cut(path.as_str(), SHOWN_ENDPOINT);
+                let found = match tree(script) {
+                    Some((_, _, Some(dir))) => format!("{path} in {}", dir.join(&path).display()),
+                    _ => format!(
+                        "{path}, whose files are gone: {} lays them out again",
+                        wakaru(script)
+                    ),
+                };
+                (Some((script, at)), found)
+            }
+        };
+        let text = at.and_then(|(script, at)| self.sources.get(script)?.get(at..));
+        let code = text.map_or_else(String::new, |text| {
+            // A minified script is one long line: only what is shown is read of it.
+            let ends = |c: &char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+            let line: String = text
+                .chars()
+                .take(AT_CALL + 1)
+                .take_while(|c| !ends(c))
+                .collect();
+            format!("  `{}`", one_line(&line, AT_CALL))
+        });
+        let function = match frame.function.as_str() {
+            "" => "(top level)".to_owned(),
+            name => one_line(name, FUNCTION),
+        };
+        let (line, column) = (frame.line, frame.column);
+        format!(
+            "{function}  {}:{line}:{column}  {found}{code}",
+            shown(frame.script.as_str())
+        )
+    }
+}
+
+/// Which code sent the captures `subject` names: each distinct stack the sessions
+/// recorded for them once, most requests first, each call placed in the module of its
+/// script's source tree, a page at a time.
+fn trace(
+    store: &Store,
+    snapshot: &Snapshot,
+    subject: &str,
+    after: Option<&str>,
+) -> Result<String, Rejection> {
+    let ledger = &snapshot.ledger;
+    let (wanted, title) = traced(store, ledger, subject)?;
+    // A session that does not read records nothing.
+    let sessions: Vec<(&EvidenceId, Session)> = (ledger.evidence_of(EvidenceKind::Session))
+        .filter_map(|id| Some((id, session(store, id).ok()?)))
+        .collect();
+    let (order, named) = stacks(&sessions, &wanted);
+    let key = |t: &Traced<'_>| {
+        format!(
+            "{}:{}",
+            short(sessions[t.session].0.as_str()),
+            t.request + 1
+        )
+    };
+    let from = match after {
+        None => 0,
+        Some(text) => order.iter().position(|t| key(t) == text).map(|at| at + 1).ok_or_else(|| {
+            reject(
+                "stack_unknown",
+                text,
+                "No stack of this trace has its first request there.",
+                "Give `after` what the `more:` line of the previous page gives, or ask again without it.",
+            )
+        })?,
+    };
+    let requests = order.iter().map(|t| t.requests).sum();
+    let mut out = format!(
+        "trace of {title}: {} with {}\n",
+        counted(requests, "request"),
+        counted(order.len(), "stack")
+    );
+    if let Some(unnamed) = wanted.len().checked_sub(named.len()).filter(|n| *n > 0) {
+        let _ = writeln!(
+            out,
+            "named by no session: {unnamed} of the {}, so nothing recorded what sent them; add the session they were captured in with add_evidence kind=session",
+            counted(wanted.len(), "capture"),
+        );
+    }
+    let page: Vec<&Traced<'_>> = order.iter().skip(from).take(STACKS).collect();
+    let scripts = Scripts::load(store, ledger, &sessions, &page)?;
+    for (rank, traced) in (from + 1..).zip(&page) {
+        let (id, record) = &sessions[traced.session];
+        let _ = writeln!(
+            out,
+            "stack {rank}: {}, first request {} of session {}",
+            counted(traced.requests, "request"),
+            traced.request + 1,
+            short(id.as_str())
+        );
+        if traced.stack.is_empty() {
+            out.push_str("  no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect\n");
+        }
+        for frame in traced.stack.iter().take(CALLS) {
+            let _ = writeln!(out, "  {}", scripts.row(record, frame));
+        }
+        if let Some(more) = traced.stack.len().checked_sub(CALLS).filter(|n| *n > 0) {
+            let _ = writeln!(out, "  and {} further out", counted(more, "call"));
+        }
+    }
+    match (page.last(), order.len() > from + STACKS) {
+        (Some(last), true) => {
+            let _ = writeln!(out, "more: ask again with after={}", key(last));
+        }
+        (None, _) => out.push_str("nothing\n"),
+        _ => out.push_str("end\n"),
+    }
+    out.push_str("next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown");
+    Ok(stamp(snapshot, &out))
+}
+
+/// `n` things, in the singular for one.
+fn counted(n: usize, thing: &str) -> String {
+    match n {
+        1 => format!("1 {thing}"),
+        n => format!("{n} {thing}s"),
+    }
+}
+
+/// Untrusted text on one line, each control character a space, cut to `max` characters.
+fn one_line(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let mut line: String = (chars.by_ref().take(max))
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if chars.next().is_some() {
+        line.push('…');
+    }
+    line
 }
 
 /// Why a claim has its status: its premises, its recent verdicts and any counterexample.
@@ -2755,6 +3091,220 @@ mod tests {
 {"exchange": {"at": 40, "page": "https://shop.example/", "stack": [{"script": "https://shop.example/app.js", "line": 1, "column": 1}], "exchange": {"request": {"method": "GET", "url": "https://shop.example/api/cart?token=s3cret"}, "response": {"status": 200, "body": {"text": "{\"items\": []}"}}}}}
 {"socket": {"address": "wss://shop.example/live", "page": "https://shop.example/", "at": 45, "messages": [{"at": 1, "direction": "sent", "payload": {"text": "{\"type\": \"hello\"}"}}]}}
 "#;
+
+    /// A script whose two functions are a module each, with the call of the second
+    /// on a line of its own that is in no module.
+    const APP: &str =
+        "function get(e){return fetch(\"/api/cart/\"+e)}function show(){get(1)}\nshow();";
+
+    /// A ledger holding a session file made of `lines`, as `add_evidence` imports one.
+    fn with_session(
+        dir: &std::path::Path,
+        lines: &[rmcp::serde_json::Value],
+    ) -> Result<Store, Box<dyn std::error::Error>> {
+        let header = rmcp::serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}});
+        let file = dir.join("shop.session");
+        let text: Vec<String> = std::iter::once(&header)
+            .chain(lines)
+            .map(ToString::to_string)
+            .collect();
+        std::fs::write(&file, text.join("\n"))?;
+        let store = Store::open(dir.join("l.db"))?;
+        add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+            .map_err(|r| r.to_string())?;
+        Ok(store)
+    }
+
+    /// One request of a session: a GET of `url` sent by `stack`, written as
+    /// `(script, line, column, function)` innermost first.
+    fn sent(at: u64, url: &str, stack: &[(&str, u32, u32, &str)]) -> rmcp::serde_json::Value {
+        let stack: Vec<_> = (stack.iter())
+            .map(|(script, line, column, function)| rmcp::serde_json::json!({"script": script, "line": line, "column": column, "function": function}))
+            .collect();
+        rmcp::serde_json::json!({"exchange": {"at": at, "page": "https://shop.example/", "stack": stack, "exchange": {"request": {"method": "GET", "url": url}, "response": {"status": 200}}}})
+    }
+
+    /// A tree recovered from `script` by hand, as Wakaru would record one: each module
+    /// with its text and the bytes it came from. Its files are laid out.
+    fn recovered_by_hand(
+        store: &Store,
+        script: &EvidenceId,
+        modules: &[(&str, &str, std::ops::Range<u64>)],
+    ) -> Result<EvidenceId, Box<dyn std::error::Error>> {
+        use ledger_core::source_tree::{Module, ModulePath};
+        let mut tree = BTreeMap::new();
+        for (path, text, range) in modules {
+            let source = store.add_evidence(EvidenceKind::Artifact, text.as_bytes())?;
+            let ranges = vec![range.clone()];
+            tree.insert(ModulePath::new(*path)?, Module { source, ranges });
+        }
+        let tool = ledger_core::ToolRef {
+            id: "wakaru".into(),
+            version: "1.17.0".into(),
+        };
+        let tree = SourceTree::new(
+            tool.clone(),
+            script.clone(),
+            "webpack5".into(),
+            Split::Structural,
+            tree,
+        )?;
+        let output =
+            store.add_evidence(EvidenceKind::SourceTree, &rmcp::serde_json::to_vec(&tree)?)?;
+        let inputs = BTreeSet::from([script.clone()]);
+        store.append(Event::Derived {
+            tool,
+            inputs,
+            output: output.clone(),
+        })?;
+        laid_out(store, &output, &tree).map_err(|r| r.to_string())?;
+        Ok(output)
+    }
+
+    #[test]
+    fn a_request_is_traced_to_the_module_that_sent_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (app, vendor) = (
+            "https://shop.example/app.js?v=s3cret",
+            "https://shop.example/vendor.js",
+        );
+        let name = format!("send\n{}", "x".repeat(10_000));
+        let calls = [(app, 1, 24, "get"), (app, 1, 62, "show"), (app, 2, 1, "")];
+        let elsewhere = [
+            (vendor, 1, 3, name.as_str()),
+            ("https://shop.example/", 4, 9, "onclick"),
+            (app, 9, 1, "get"),
+            (app, 1, u32::MAX, "get"),
+        ];
+        let store = with_session(
+            dir.path(),
+            &[
+                sent(0, "https://shop.example/", &[]),
+                sent(10, "https://shop.example/api/cart/1?token=s3cret", &calls),
+                sent(20, "https://shop.example/api/cart/2", &calls),
+                sent(30, "https://shop.example/api/cart/3", &elsewhere),
+                rmcp::serde_json::json!({"script": {"address": app, "source": APP}}),
+                rmcp::serde_json::json!({"script": {"address": vendor, "source": "a.post(\"/api/cart/\"+n)"}}),
+            ],
+        )?;
+        let script = EvidenceId::of(APP.as_bytes());
+        let tree = recovered_by_hand(
+            &store,
+            &script,
+            &[
+                (
+                    "src/cart.js",
+                    "export function get(id) {\n  return fetch(`/api/cart/${id}`);\n}\n",
+                    0..45,
+                ),
+                (
+                    "src/show.js",
+                    "export function show() {\n  get(1);\n}\n",
+                    45..68,
+                ),
+            ],
+        )?;
+        // A capture added on its own: no session recorded what sent it.
+        let lone = br#"{"request": {"method": "GET", "url": "https://shop.example/api/cart/4"}, "response": {"status": 200}}"#;
+        store.add_evidence(EvidenceKind::HttpExchange, lone)?;
+        let trace = |subject: &str| ask(&store, About::Trace, None, Some(subject), None);
+        let files = ledger_os::absolute(&store.sources_dir())?;
+        let mut log = String::new();
+        for subject in ["GET shop.example/api/cart/{id}", "GET shop.example/"] {
+            let reply = trace(subject).map_err(|r| r.to_string())?;
+            let _ = write!(log, "ask about=trace subject={subject}\n{reply}\n\n");
+        }
+        let session = store
+            .snapshot()
+            .ledger
+            .evidence_of(EvidenceKind::Session)
+            .next()
+            .cloned();
+        let page =
+            super::session(&store, &session.ok_or("no session")?).map_err(|r| r.to_string())?;
+        let by_id = trace(&page.exchanges()[0].exchange.as_str()[..SHORT]);
+        let _ = write!(
+            log,
+            "ask about=trace subject=<the page's capture>\n{}\n\n",
+            by_id.unwrap_or_else(|r| format!("REJECTED {r}"))
+        );
+        for subject in [tree.as_str(), "/api/cart/{id}"] {
+            let _ = write!(
+                log,
+                "ask about=trace subject={}\n{}\n\n",
+                short(subject),
+                rejected(trace(subject))
+            );
+        }
+        let _ = write!(
+            log,
+            "ask about=trace\n{}\n",
+            rejected(ask(&store, About::Trace, None, None, None))
+        );
+        let log = log.replace(&*files.to_string_lossy(), "<ledger>.sources");
+        insta::assert_snapshot!("trace", log);
+        assert!(!log.contains("s3cret"), "a query string was shown");
+        assert!(
+            !log.contains("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+            "a long name was shown whole"
+        );
+        // The file a call is placed in is the module's text, to read.
+        let module = files.join(tree.as_str()).join("src/cart.js");
+        assert!(std::fs::read_to_string(module)?.contains("fetch(`/api/cart/${id}`)"));
+        Ok(())
+    }
+
+    #[test]
+    fn traced_stacks_are_paged_by_their_first_request() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let vendor = "https://shop.example/vendor.js";
+        // Stack n sends n requests, at column n; the most requests come first.
+        let mut lines = vec![
+            rmcp::serde_json::json!({"script": {"address": vendor, "source": "a.post(\"/api/cart/\"+n)"}}),
+        ];
+        let mut at = 0;
+        for n in 1..=u32::try_from(STACKS)? + 2 {
+            for _ in 0..n {
+                at += 1;
+                lines.push(sent(
+                    at,
+                    &format!("https://shop.example/api/cart/{at}"),
+                    &[(vendor, 1, n, "post")],
+                ));
+            }
+        }
+        let store = with_session(dir.path(), &lines)?;
+        let trace = |after: Option<&str>| {
+            ask(
+                &store,
+                About::Trace,
+                None,
+                Some("GET shop.example/api/cart/{id}"),
+                after,
+            )
+        };
+        let first = trace(None).map_err(|r| r.to_string())?;
+        let more = first
+            .lines()
+            .find_map(|l| l.strip_prefix("more: ask again with after="))
+            .ok_or("no more line")?;
+        let second = trace(Some(more)).map_err(|r| r.to_string())?;
+        let ranks = |page: &str| -> Vec<String> {
+            page.lines()
+                .filter(|l| l.starts_with("stack "))
+                .map(|l| l.split(',').next().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let expected: Vec<String> = (1..=STACKS + 2)
+            .map(|rank| format!("stack {rank}: {}", counted(STACKS + 3 - rank, "request")))
+            .collect();
+        assert_eq!([ranks(&first), ranks(&second)].concat(), expected);
+        assert!(second.contains("\nend\n"), "{second}");
+        // The first page's last stack is the one at column 3: its first request is the 4th.
+        assert!(more.ends_with(":4"), "{more}");
+        assert!(rejected(trace(Some("0123abcd:1"))).starts_with("stack_unknown"));
+        Ok(())
+    }
 
     /// The full id of the evidence a reply names on its last line.
     fn named(store: &Store, reply: &str) -> Result<EvidenceId, Box<dyn std::error::Error>> {
