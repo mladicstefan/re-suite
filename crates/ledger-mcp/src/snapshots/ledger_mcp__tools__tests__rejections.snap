@@ -11,7 +11,7 @@ evidence_not_applicable [6cfbecad6ee9]: It is `POST https://game.example/score`,
 key_unknown [0123abcd]: No evidence has this id. Next: Add the key file with add_evidence kind=secret and cite its id as `key`.
 key_not_secret [6cfbecad6ee9]: This evidence is not of kind secret. Next: Add the key file with add_evidence kind=secret and cite its id as `key`.
 claim_inadmissible [claim]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Fix the claim and propose it again.
-claim_inadmissible [claim]: after the path, each after one space, an endpoint takes one `type=text/html` for the response's media type and any number of `body.name=value` for a top-level string field of a JSON request body, like `GET /{page} type=text/html` or `POST /graphql body.operationName=GetCart`. Next: Fix the claim and propose it again.
+claim_inadmissible [claim]: after the path, each after one space, an endpoint takes one `type=text/html` for the response's media type and any number of `body.name=value` for a string field of a JSON request body, with `.` between the names of nested fields, like `GET /{page} type=text/html` or `POST /graphql body.operationName=GetCart`. Next: Fix the claim and propose it again.
 argument_missing [claim]: about=claim needs `claim`. Next: Call ask again with that argument.
 argument_missing [subject]: about=subject needs `subject`. Next: Call ask again with that argument.
 claim_unknown [0123abcd]: No claim has this id. Next: Use ask with about=all to list claims, or propose the claim first.

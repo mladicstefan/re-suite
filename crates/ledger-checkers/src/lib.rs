@@ -596,11 +596,12 @@ fn failure(error: &jsonschema::ValidationError<'_>) -> String {
 }
 
 /// A message a message claim speaks about, read as JSON: a text message in the claim's
-/// direction that has every body field its scope names. `None` for one it says nothing
-/// about; without a body field in the scope, a text that is not JSON is about it and fails.
+/// direction that has every body field its scope names, read as a request body's are.
+/// `None` for one it says nothing about; without a body field in the scope, a text that
+/// is not JSON is about it and fails.
 fn picked(
     direction: Direction,
-    fields: &[(String, String)],
+    fields: &[(Vec<String>, String)],
     message: &Message,
 ) -> Option<Result<serde_json::Value, String>> {
     let Body::Text(text) = &message.payload else {
@@ -614,8 +615,8 @@ fn picked(
         return Some(json.map_err(|e| format!("is not JSON: {e}")));
     }
     let json = json.ok()?;
-    let has = |(name, value): &(String, String)| {
-        json.get(name).and_then(serde_json::Value::as_str) == Some(value.as_str())
+    let has = |(path, value): &(Vec<String>, String)| {
+        ledger_core::string_at(&json, path) == Some(value.as_str())
     };
     fields.iter().all(has).then_some(Ok(json))
 }
@@ -4609,6 +4610,53 @@ mod tests {
             direction,
             schema,
         })
+    }
+
+    #[test]
+    fn a_body_field_inside_objects_picks_messages_as_it_picks_request_bodies()
+    -> Result<(), CheckError> {
+        let texts = [
+            r#"{"type": "event", "data": {"kind": "trade", "price": 1}}"#,
+            r#"{"type": "event", "data": {"kind": "quote"}}"#,
+            r#"{"type": "event", "data": "trade"}"#,
+            r#"{"data.kind": "trade"}"#,
+        ];
+        let messages = texts.map(|t| (Direction::Received, Body::Text(t.into())));
+        let feed = socket("wss://chat.example/socket", messages.into())?;
+        let stored =
+            serde_json::to_vec(&feed).map_err(|e| CheckError::InvalidClaim(e.to_string()))?;
+        let evidence = [(EvidenceId::of(&stored), EvidenceKind::Socket, &stored[..])];
+        let trades = message_claim(
+            "WS chat.example/socket body.data.kind=trade",
+            Direction::Received,
+            serde_json::json!({"properties": {"data": {"type": "object", "required": ["price"]}}}),
+        );
+        let verdict = check_claim(
+            &ClaimId::of(b"c"),
+            &trades,
+            &evidence,
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(verdict, Ok(Verdict::Held { runs, .. }) if runs.get() == 1),
+            "{verdict:?}"
+        );
+        // The same scope picks the same JSON sent as a request body, and no other.
+        let endpoint = Endpoint::parse("POST /socket body.data.kind=trade")
+            .map_err(|e| CheckError::InvalidClaim(e.into()))?;
+        let picked: Vec<bool> = (texts.iter())
+            .map(|t| {
+                endpoint.matches(&exchange(
+                    "/socket",
+                    ("a", "b"),
+                    t,
+                    200,
+                    &serde_json::json!({}),
+                ))
+            })
+            .collect();
+        assert_eq!(picked, [true, false, false, false]);
+        Ok(())
     }
 
     #[test]

@@ -175,11 +175,10 @@ fn place(kind: &ClaimKind, mark: Value) -> Result<Placed, Left> {
         },
         // A JSON Schema `if` says which bodies the claim is about and nothing of the others.
         ClaimKind::RequestBodySchema(c) => {
-            let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
-            let values: serde_json::Map<String, Value> = (fields.iter())
-                .map(|(name, value)| (name.clone(), json!({"const": value})))
-                .collect();
-            let only = json!({"type": "object", "required": names, "properties": values});
+            let mut only = json!({"type": "object", "required": [], "properties": {}});
+            for (path, value) in &fields {
+                holding(&mut only, path, value);
+            }
             Statement::RequestBody {
                 schema: json!({"if": only, "then": c.schema, "x-ledger": mark}),
                 required: false,
@@ -196,6 +195,30 @@ fn place(kind: &ClaimKind, mark: Value) -> Result<Placed, Left> {
         statement,
         mark,
     })
+}
+
+/// Adds to an object schema that the string `value` is at `path`, each name inside the
+/// object the one before it holds.
+fn holding(schema: &mut Value, path: &[String], value: &str) {
+    let Some((name, inner)) = path.split_first() else {
+        return;
+    };
+    if let Some(required) = schema["required"].as_array_mut()
+        && !required.contains(&json!(name))
+    {
+        required.push(json!(name));
+    }
+    let field = &mut schema["properties"][name];
+    if inner.is_empty() {
+        field["const"] = json!(value);
+        return;
+    }
+    if field.get("properties").is_none() {
+        field["type"] = json!("object");
+        field["required"] = json!([]);
+        field["properties"] = json!({});
+    }
+    holding(field, inner, value);
 }
 
 /// A path's segments with every placeholder as `{}`: two paths of one shape are one
@@ -686,6 +709,35 @@ mod tests {
         }
         let written = ids.iter().filter(|id| text.contains(id.as_str())).count();
         assert_eq!(written, export.statements);
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_field_inside_objects_is_a_condition_inside_objects() -> TestResult {
+        let persisted = "POST api.shop.example/graphql body.operationName=GetCart body.extensions.persistedQuery.sha256Hash=ab12 body.extensions.persistedQuery.version%2Ex=1";
+        let claims = [(
+            body(persisted, json!({"required": ["variables"]})),
+            Fate::Held(1),
+        )];
+        let export = export(&ledger(&claims)?, 1);
+        let schema = &export.document["paths"]["/graphql"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"];
+        let only = &schema["if"];
+        let query = json!({
+            "type": "object",
+            "required": ["persistedQuery"],
+            "properties": {"persistedQuery": {
+                "type": "object",
+                "required": ["sha256Hash", "version.x"],
+                "properties": {"sha256Hash": {"const": "ab12"}, "version.x": {"const": "1"}},
+            }},
+        });
+        let want = json!({
+            "type": "object",
+            "required": ["operationName", "extensions"],
+            "properties": {"operationName": {"const": "GetCart"}, "extensions": query},
+        });
+        assert_eq!(*only, want, "{schema}");
         Ok(())
     }
 

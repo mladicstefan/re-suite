@@ -343,6 +343,40 @@ mod tests {
         assert_eq!(found.alike, 1);
     }
 
+    #[test]
+    fn an_operation_one_session_sends_is_a_change_of_its_own() {
+        let operation = |name: &str| {
+            let mut indexed = seen(
+                "POST",
+                "https://api.shop.example/graphql",
+                200,
+                "application/json",
+            );
+            indexed.operation = Some(format!("body.operationName={name}"));
+            indexed
+        };
+        let older = [operation("GetCart"), operation("AddItem")];
+        let newer = [operation("GetCart"), operation("GetBasket")];
+        let none = (BTreeSet::new(), BTreeMap::new());
+        let changes = compare(
+            side(&older, &none.0, &none.1),
+            side(&newer, &none.0, &none.1),
+        );
+        let shown = |groups: &[Group]| -> Vec<String> {
+            groups.iter().map(|g| g.endpoint.clone()).collect()
+        };
+        let found = &changes.endpoints;
+        assert_eq!(
+            shown(&found.only_older),
+            ["POST api.shop.example/graphql body.operationName=AddItem"]
+        );
+        assert_eq!(
+            shown(&found.only_newer),
+            ["POST api.shop.example/graphql body.operationName=GetBasket"]
+        );
+        assert_eq!((found.differ.len(), found.alike), (0, 1));
+    }
+
     fn script(address: &str, text: &str) -> Result<Script, &'static str> {
         Ok(Script {
             address: Address::new(address)?,

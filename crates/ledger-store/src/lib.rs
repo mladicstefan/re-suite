@@ -16,7 +16,7 @@ use rusqlite::{Connection, OpenFlags, params};
 
 /// Bumped by every schema change; each bump needs a forward migration and a
 /// ledger file of the old version under `tests/fixtures`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Jobs waiting for the writer. A full queue blocks the producer.
 const QUEUE: usize = 1024;
@@ -72,7 +72,7 @@ CREATE TRIGGER events_no_delete BEFORE DELETE ON events
 CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
-PRAGMA user_version = 4;
+PRAGMA user_version = 5;
 ";
 
 /// Forward-only migrations: entry `n` takes a file from schema version `n + 1` to `n + 2`.
@@ -80,7 +80,9 @@ PRAGMA user_version = 4;
 /// Version 3 refuses an insert over an existing event, which a REPLACE does without a
 /// DELETE trigger firing. Version 4 indexes the response's media type and the operation
 /// a request body names, and reads every capture indexed before it again ([`REINDEX`]).
-const MIGRATIONS: [&str; 3] = [
+/// Version 5 writes the operation as an endpoint selects it, and also reads it from a
+/// GET's query string and from a persisted query's hash, so it reads them again too.
+const MIGRATIONS: [&str; 4] = [
     "
 ALTER TABLE evidence ADD COLUMN method TEXT;
 ALTER TABLE evidence ADD COLUMN url TEXT;
@@ -98,10 +100,13 @@ ALTER TABLE evidence ADD COLUMN media_type TEXT;
 ALTER TABLE evidence ADD COLUMN operation TEXT;
 PRAGMA user_version = 4;
 ",
+    "
+PRAGMA user_version = 5;
+",
 ];
 
-/// The migration whose transaction also indexes again every capture indexed before it.
-const REINDEX: usize = 2;
+/// The migrations whose transaction also indexes again every capture indexed before it.
+const REINDEX: [usize; 2] = [2, 3];
 
 /// The ledger as of event `seq`. Never changes once published.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -194,7 +199,7 @@ impl Store {
         for (at, migration) in migrations.filter(|_| version >= 1) {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(migration)?;
-            if at == REINDEX {
+            if REINDEX.contains(&at) {
                 reindex(&tx, &evidence_dir)?;
             }
             tx.commit()?;
@@ -830,7 +835,52 @@ mod tests {
             ("POST", Some(200))
         );
         assert_eq!(indexed.media_type.as_deref(), Some("application/json"));
-        assert_eq!(indexed.operation.as_deref(), Some("operationName=GetCart"));
+        assert_eq!(
+            indexed.operation.as_deref(),
+            Some("body.operationName=GetCart")
+        );
+        let version: i64 =
+            Connection::open(&db)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn captures_indexed_before_version_5_are_indexed_again_by_the_operation_they_name() -> TestResult
+    {
+        // Written once by `file_one_of_each` and three GraphQL captures at version 4: an
+        // operation named in a JSON body, one named in a GET's query string, and a
+        // persisted query that sends only its hash. Version 4 indexed the first alone.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("l.db");
+        fs::copy(fixtures.join("v4.db"), &db)?;
+        let evidence = sidecar(&db, ".evidence");
+        fs::create_dir(&evidence)?;
+        for file in fs::read_dir(fixtures.join("v4.db.evidence"))? {
+            let file = file?;
+            fs::copy(file.path(), evidence.join(file.file_name()))?;
+        }
+        assert_eq!(statuses(&replay(&db)?.ledger), one_of_each()?);
+        let store = Store::open(&db)?;
+        assert_eq!(statuses(&store.snapshot().ledger), one_of_each()?);
+        let mut named: Vec<(String, Option<String>)> = (store.http_evidence(None, 10)?)
+            .into_iter()
+            .map(|(_, indexed)| (indexed.method, indexed.operation))
+            .collect();
+        named.sort();
+        let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        assert_eq!(
+            named,
+            [
+                ("GET".into(), Some("?operationName=Search".into())),
+                (
+                    "POST".into(),
+                    Some(format!("body.extensions.persistedQuery.sha256Hash={hash}"))
+                ),
+                ("POST".into(), Some("body.operationName=GetCart".into())),
+            ]
+        );
         let version: i64 =
             Connection::open(&db)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
         assert_eq!(version, SCHEMA_VERSION);

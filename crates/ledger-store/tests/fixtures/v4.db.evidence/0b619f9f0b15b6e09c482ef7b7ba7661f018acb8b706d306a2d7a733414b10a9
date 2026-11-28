@@ -1,0 +1,1 @@
+{"request": {"method": "GET", "url": "https://api.shop.example/graphql?operationName=Search&query=query%20Search%20%7B%20search%20%7B%20sku%20%7D%20%7D"}, "response": {"status": 200, "headers": [{"name": "content-type", "value": "application/json"}]}}

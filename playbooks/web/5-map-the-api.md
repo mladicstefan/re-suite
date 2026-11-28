@@ -21,7 +21,8 @@ uncovered: 4 of 7 endpoints, 6 of 11 captures
 uncovered  GET api.shop.example/v1/users/{id}  3 captures  status 200 404  type application/json
 uncovered  GET api.shop.example/v1/users/me  1 capture  status 200  type application/json
 uncovered  GET shop.example/logo.png  1 capture  status 200  type image/png
-covered    POST api.shop.example/graphql  3 captures  status 200  type application/json  body.operationName=AddItem body.operationName=GetCart
+uncovered  POST api.shop.example/graphql body.operationName=AddItem  1 capture  status 200  type application/json
+covered    POST api.shop.example/graphql body.operationName=GetCart  2 captures  status 200  type application/json
 covered    GET shop.example/about  1 capture  status 200  type text/html
 end
 next: for an uncovered endpoint, propose a status_set, response_schema, ...
@@ -30,13 +31,16 @@ next: for an uncovered endpoint, propose a status_set, response_schema, ...
 - A row is one endpoint: a method, a host and a path, written as a claim writes it.
 - A path segment that is plainly an identifier is shown as `{id}`, then `{id2}`: digits,
   a UUID, or 16 or more hex digits with a digit among them. `me` and `logo.png` stay.
+- An address whose requests name an operation has one row for each: a GraphQL operation
+  (`body.operationName=...`, or `?operationName=...` when it is sent by GET), a JSON-RPC
+  method (`body.method=...`), or a persisted query that sends only its hash
+  (`body.extensions.persistedQuery.sha256Hash=...`). The address alone is the requests
+  that name none.
 - `status` lists the statuses seen. `none` is a request that got no answer.
 - `type` lists the media types of the responses.
-- `body.operationName=...` and `body.method=...` are the GraphQL operations and JSON-RPC
-  methods the request bodies name, when there are five or fewer.
 - Uncovered rows come first, most captures first. A row is covered once a claim that is
-  neither refuted nor withdrawn is about one of its captures. One claim on one GraphQL
-  operation covers the whole address, so check its other operations yourself.
+  neither refuted nor withdrawn is about one of its captures. A claim on the address
+  alone is about every operation there, so it covers each of their rows.
 - `more: ask again with after=...` gives the next page.
 
 ## Propose on all captures
@@ -64,7 +68,9 @@ one space.
 - `type=text/html` keeps the exchanges whose response has that media type.
   `GET shop.example/{page} type=text/html` is the pages and not the logo.
 - `body.operationName=GetCart` keeps the requests whose JSON body has that string at that
-  top-level field. Write one claim for each GraphQL operation and each JSON-RPC method.
+  top-level field. A field inside objects has a `.` after each name that leads to it:
+  `body.extensions.persistedQuery.sha256Hash=...`. Write one claim for each GraphQL
+  operation and each JSON-RPC method, on the endpoint its row shows.
 - Query conditions still work: `?name`, `?name=value` and `?!name`.
 
 ## Read a refutation

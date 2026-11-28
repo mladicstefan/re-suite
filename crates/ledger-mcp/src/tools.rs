@@ -805,12 +805,10 @@ const SHOWN_ENDPOINT: usize = 200;
 const SHOWN_FIELD: usize = 40;
 /// Statuses and media types listed in a row before the rest are counted.
 const LISTED_VALUES: usize = 3;
-/// Operations listed in a row; past this many only their number is.
-const FEW_OPERATIONS: usize = 5;
 
-/// Every indexed capture, grouped by method, host and path template, and whether a
-/// claim covers each group: one that is about a capture of it and is neither refuted
-/// nor withdrawn.
+/// Every indexed capture, grouped by method, host, path template and the operation
+/// it names, and whether a claim covers each group: one that is about a capture of it
+/// and is neither refuted nor withdrawn.
 ///
 /// # Errors
 /// The index cannot be read, or a capture a body condition reads cannot.
@@ -830,8 +828,8 @@ pub fn coverage(
     Ok((captured.len(), groups, covered))
 }
 
-/// Captured endpoints grouped by method, host and path template, those no claim
-/// covers first and most captures first, one page at a time.
+/// Captured endpoints grouped by method, host, path template and operation, those no
+/// claim covers first and most captures first, one page at a time.
 fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<String, Rejection> {
     let (captures, groups, covered) = coverage(store, &snapshot.ledger)?;
     let mut order: Vec<usize> = (0..groups.len()).collect();
@@ -877,7 +875,7 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
     out.push_str(if open.is_empty() {
         "next: no captured endpoint is left uncovered; export what holds with `ledger-cli <ledger> --openapi <file>`"
     } else {
-        "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim with all_captures=true; where one endpoint mixes pages and files or several operations, add `type=...` or `body.name=value` after its path"
+        "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path"
     });
     Ok(stamp(snapshot, &out))
 }
@@ -924,20 +922,6 @@ fn seen(group: &traffic::Group) -> String {
             "  type {}",
             listed(group.media_types.iter().cloned().collect())
         );
-    }
-    match group.operations.len() {
-        0 => {}
-        n if n <= FEW_OPERATIONS => {
-            let named: Vec<String> = group
-                .operations
-                .iter()
-                .map(|o| format!("body.{o}"))
-                .collect();
-            let _ = write!(row, "  {}", named.join(" "));
-        }
-        n => {
-            let _ = write!(row, "  {n} operations");
-        }
     }
     row
 }
@@ -3636,6 +3620,11 @@ mod tests {
         ))?;
         assert!(applies()?, "a refuted claim covers nothing");
         filed(claim("GET shop.example/{page} type=text/html", &[200, 404]))?;
+        assert!(applies()?, "a claim on one operation covers no other");
+        filed(claim(
+            "POST api.shop.example/graphql body.operationName=AddItem",
+            &[200],
+        ))?;
         assert!(!applies()?);
         let text = ask(&store, About::Playbooks, None, Some("map-the-api"), None)
             .map_err(|r| r.to_string())?;

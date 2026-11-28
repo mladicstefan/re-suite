@@ -612,7 +612,7 @@ impl NamesEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MessageSchema {
     /// `WS [host]/path`; `body.name=value` after it keeps the messages with that string
-    /// at that top-level field.
+    /// at that field, `body.a.b=value` inside objects.
     pub endpoint: String,
     pub direction: session::Direction,
     pub schema: serde_json::Value,
@@ -1571,9 +1571,10 @@ pub struct HttpExchange {
 /// one space: `type=text/html` keeps the exchanges whose response has that media
 /// type, compared without its parameters and in any case, and `body.operationName=GetCart`
 /// keeps the requests whose body is JSON with that string at that top-level field,
-/// percent-decoded as a query value is. `GET /{page} type=text/html` is the pages
-/// and not the files; `POST /graphql body.operationName=GetCart` is one GraphQL
-/// operation.
+/// percent-decoded as a query value is. A field inside objects is named with a `.`
+/// after each name that leads to it, `body.extensions.persistedQuery.sha256Hash=…`, and
+/// `%2E` is a dot inside one name. `GET /{page} type=text/html` is the pages and not
+/// the files; `POST /graphql body.operationName=GetCart` is one GraphQL operation.
 ///
 /// The parts are written as `name=value`, as the query conditions are, but behind a
 /// space so that no query parameter can be mistaken for them: a site can name its own
@@ -1592,8 +1593,9 @@ pub struct Endpoint<'a> {
 enum Scope<'a> {
     /// `type=text/html`: the response's media type.
     MediaType(&'a str),
-    /// `body.name=value`: a top-level string field of a JSON request body, decoded.
-    Body(String, String),
+    /// `body.name=value`: a string field of a JSON request body, at the names of the
+    /// objects that hold it and its own, each decoded.
+    Body(Vec<String>, String),
 }
 
 impl<'a> Scope<'a> {
@@ -1609,10 +1611,11 @@ impl<'a> Scope<'a> {
             };
             return (name(kind) && name(sub)).then_some(Self::MediaType(media));
         }
-        let (name, value) = text.strip_prefix("body.")?.split_once('=')?;
-        let (name, value) = (percent_decode(name), percent_decode(value));
-        (!name.is_empty() && !value.is_empty() && !name.contains('.'))
-            .then_some(Self::Body(name, value))
+        let (path, value) = text.strip_prefix("body.")?.split_once('=')?;
+        // Split before decoding, so that `%2E` is a dot inside a name.
+        let path: Vec<String> = path.split('.').map(percent_decode).collect();
+        let value = percent_decode(value);
+        (!path.iter().any(String::is_empty) && !value.is_empty()).then_some(Self::Body(path, value))
     }
 }
 
@@ -1666,6 +1669,25 @@ pub fn url_host_and_path(url: &str) -> (&str, &str) {
     };
     let path = path.split(['?', '#']).next().unwrap_or_default();
     (host, if path.is_empty() { "/" } else { path })
+}
+
+/// The string a JSON value holds at `path`, as a `body.` scope names a field: each name
+/// steps into the object the one before holds.
+#[must_use]
+pub fn string_at<'v>(value: &'v serde_json::Value, path: &[String]) -> Option<&'v str> {
+    (path.iter())
+        .try_fold(value, |held, name| held.get(name))?
+        .as_str()
+}
+
+/// A URL's query parameters in order, each name and value percent-decoded.
+fn query_pairs(url: &str) -> Vec<(String, String)> {
+    let query = url.split('#').next().unwrap_or_default();
+    let query = query.split_once('?').map_or("", |(_, q)| q);
+    (query.split('&').filter(|p| !p.is_empty()))
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .map(|(name, value)| (percent_decode(name), percent_decode(value)))
+        .collect()
 }
 
 /// Decodes `%XX` escapes; anything else, including a lone `%`, is kept as it is.
@@ -1725,7 +1747,7 @@ impl<'a> Endpoint<'a> {
             .filter(|p| matches!(p, Scope::MediaType(_)));
         if parts.iter().any(Option::is_none) || media.count() > 1 {
             return Err(
-                "after the path, each after one space, an endpoint takes one `type=text/html` for the response's media type and any number of `body.name=value` for a top-level string field of a JSON request body, like `GET /{page} type=text/html` or `POST /graphql body.operationName=GetCart`",
+                "after the path, each after one space, an endpoint takes one `type=text/html` for the response's media type and any number of `body.name=value` for a string field of a JSON request body, with `.` between the names of nested fields, like `GET /{page} type=text/html` or `POST /graphql body.operationName=GetCart`",
             );
         }
         // `!name=value` is refused: "absent" is about a name, not about one of its values.
@@ -1779,12 +1801,7 @@ impl<'a> Endpoint<'a> {
         if self.conditions.is_empty() {
             return self.matches_path(method, url);
         }
-        let query = url.split('#').next().unwrap_or_default();
-        let query = query.split_once('?').map_or("", |(_, q)| q);
-        let pairs: Vec<(String, String)> = (query.split('&').filter(|p| !p.is_empty()))
-            .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
-            .map(|(name, value)| (percent_decode(name), percent_decode(value)))
-            .collect();
+        let pairs = query_pairs(url);
         let has = |name: &str| pairs.iter().any(|(n, _)| *n == percent_decode(name));
         let met = |condition: &str| match (condition.strip_prefix('!'), condition.split_once('=')) {
             (Some(name), _) => !has(name),
@@ -1823,9 +1840,10 @@ impl<'a> Endpoint<'a> {
             .find_map(|part| part.strip_prefix("type="))
     }
 
-    /// The body fields the scope names, each a top-level field and the string it holds, decoded.
+    /// The body fields the scope names, each the names that lead to it from the top
+    /// and the string it holds, decoded.
     #[must_use]
-    pub fn body_fields(&self) -> Vec<(String, String)> {
+    pub fn body_fields(&self) -> Vec<(Vec<String>, String)> {
         let parts = self.scope.split(' ').filter_map(Scope::read);
         let fields = parts.filter_map(|part| match part {
             Scope::Body(name, value) => Some((name, value)),
@@ -1860,9 +1878,10 @@ impl<'a> Endpoint<'a> {
                         .is_some_and(|got| got.eq_ignore_ascii_case(want)),
                     Mismatch::MediaType,
                 ),
-                Scope::Body(name, value) => {
+                Scope::Body(path, value) => {
                     let fields = fields.get_or_insert_with(|| json_fields(request));
-                    let got = fields.as_ref().and_then(|f| f.get(&name)?.as_str());
+                    let got = (path.split_first())
+                        .and_then(|(first, inner)| string_at(fields.as_ref()?.get(first)?, inner));
                     (got == Some(value.as_str()), Mismatch::Body)
                 }
             };
@@ -2972,20 +2991,63 @@ mod tests {
     }
 
     #[test]
+    fn a_body_field_inside_objects_tells_a_persisted_query_by_its_hash() -> Result<(), &'static str>
+    {
+        let hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let endpoint = format!("POST /graphql body.extensions.persistedQuery.sha256Hash={hash}");
+        let persisted = Endpoint::parse(&endpoint)?;
+        let post = |body: &str| captured("POST", "/graphql", Some(Body::Text(body.into())), None);
+        let sent = |hash: &str| {
+            post(&format!(
+                r#"{{"extensions": {{"persistedQuery": {{"version": 1, "sha256Hash": "{hash}"}}}}}}"#
+            ))
+        };
+        assert!(persisted.matches(&sent(hash)));
+        assert_eq!(persisted.mismatch(&sent("00")), Some(Mismatch::Body));
+        // Every name on the way must hold an object, and the last one the string.
+        for body in [
+            r#"{"extensions": "persistedQuery"}"#.to_owned(),
+            r#"{"extensions": {"persistedQuery": {"sha256Hash": 7}}}"#.to_owned(),
+            format!(r#"{{"extensions.persistedQuery.sha256Hash": "{hash}"}}"#),
+            format!(r#"{{"persistedQuery": {{"sha256Hash": "{hash}"}}}}"#),
+        ] {
+            assert_eq!(
+                persisted.mismatch(&post(&body)),
+                Some(Mismatch::Body),
+                "{body}"
+            );
+        }
+        // `%2E` keeps a dot inside one name.
+        let dotted = Endpoint::parse("POST /graphql body.a%2Eb=1")?;
+        assert!(dotted.matches(&post(r#"{"a.b": "1"}"#)));
+        assert!(!dotted.matches(&post(r#"{"a": {"b": "1"}}"#)));
+        Ok(())
+    }
+
+    #[test]
     fn a_scope_that_cannot_be_read_is_refused_with_the_right_form() -> Result<(), &'static str> {
         let both = Endpoint::parse("GET /x?a type=text/html body.op=Q")?;
         assert_eq!(both.parts(), ("GET", None, "/x", "a"));
         assert_eq!(both.scope(), "type=text/html body.op=Q");
         assert_eq!(both.media(), Some("text/html"));
         let spaced = Endpoint::parse("POST /rpc body.method=get%20all")?;
-        assert_eq!(spaced.body_fields(), [("method".into(), "get all".into())]);
+        assert_eq!(
+            spaced.body_fields(),
+            [(vec!["method".into()], "get all".into())]
+        );
+        let nested = Endpoint::parse("POST /q body.a.b%2Ec=1")?;
+        assert_eq!(
+            nested.body_fields(),
+            [(vec!["a".into(), "b.c".into()], "1".into())]
+        );
         for bad in [
             "GET /x type=html",
             "GET /x type=text/html type=image/png",
             "GET /x type=text/ht ml",
             "GET /x body.=1",
             "GET /x body.a=",
-            "GET /x body.a.b=1",
+            "GET /x body.a..b=1",
+            "GET /x body.a.=1",
             "GET /x body.a",
             "GET /x content-type=text/html",
             "GET /x  type=text/html",

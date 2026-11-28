@@ -1,10 +1,13 @@
 //! Captured traffic as an agent maps an API from it: what the store's index holds of
-//! each exchange, and the exchanges grouped by method, host and path template.
+//! each exchange, and the exchanges grouped by method, host, path template and the
+//! operation they name.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::{
-    Body, Endpoint, Header, HttpExchange, HttpRequest, HttpResponse, media_type, url_host_and_path,
+    Endpoint, Header, HttpExchange, HttpRequest, HttpResponse, Scope, json_fields, media_type,
+    query_pairs, url_host_and_path,
 };
 
 /// The longest operation name the index keeps. GraphQL names and JSON-RPC methods
@@ -21,7 +24,7 @@ pub struct Indexed {
     pub status: Option<u16>,
     /// The response's media type, as [`media_type`] reads it.
     pub media_type: Option<String>,
-    /// The operation the request body names, as [`operation`] reads it.
+    /// The operation the request names, as [`operation`] writes it.
     pub operation: Option<String>,
 }
 
@@ -62,7 +65,8 @@ impl Indexed {
 
     /// The capture as `endpoint` needs it to say whether the capture belongs to it:
     /// what the index holds, or what `read` gives when the endpoint reads the body.
-    /// `None` when the request line already rules the capture out.
+    /// `None` when the request line, or the operation the index holds, already rules
+    /// the capture out.
     ///
     /// # Errors
     /// `read` fails.
@@ -75,29 +79,67 @@ impl Indexed {
             return Ok(None);
         }
         if endpoint.reads_body() {
+            // The index holds the field a request names its operation by: a capture
+            // that holds another value there cannot meet a condition on that field.
+            let held = self.operation.as_deref().and_then(Scope::read);
+            if let Some(Scope::Body(path, held)) = held {
+                let fields = endpoint.body_fields();
+                if (fields.iter()).any(|(name, value)| *name == path && *value != held) {
+                    return Ok(None);
+                }
+            }
             return read().map(Some);
         }
         Ok(Some(self.exchange()))
     }
 }
 
-/// The operation a request body names, written as an endpoint's scope writes it
-/// without `body.`: the top-level string `operationName` of a JSON object body
-/// (GraphQL), else its `method` (JSON-RPC). `operationName=GetCart`. `None` for
-/// any other body, and for a value longer than [`MAX_OPERATION`].
+/// The operation a request names, written as an endpoint selects it. For a JSON object
+/// body: its top-level string `operationName` (GraphQL), else its `method` (JSON-RPC),
+/// else the hash a persisted query sends in place of its document, as
+/// `body.operationName=GetCart`, `body.method=eth_call` or
+/// `body.extensions.persistedQuery.sha256Hash=…`. For a request without one: the
+/// `operationName` of its query string (GraphQL sent by GET), as
+/// `?operationName=Search`. `None` for any other request, and for a value that is
+/// empty or longer than [`MAX_OPERATION`].
 #[must_use]
 pub fn operation(request: &HttpRequest) -> Option<String> {
-    let Some(Body::Text(text)) = &request.body else {
-        return None;
+    let written = |field: &str, value: Option<&str>| {
+        let value = value.filter(|v| !v.is_empty() && v.chars().count() <= MAX_OPERATION)?;
+        Some(format!("{field}={}", escaped(value)))
     };
-    let fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text).ok()?;
-    ["operationName", "method"].into_iter().find_map(|name| {
-        let value = fields.get(name)?.as_str()?;
-        // A space or a `#` would end the endpoint, so they are written escaped.
-        let escaped = (value.replace('%', "%25").replace(' ', "%20")).replace('#', "%23");
-        (!value.is_empty() && value.chars().count() <= MAX_OPERATION)
-            .then(|| format!("{name}={escaped}"))
-    })
+    let Some(fields) = json_fields(request) else {
+        let named = (query_pairs(&request.url).into_iter())
+            .find_map(|(name, value)| (name == "operationName").then_some(value));
+        return written("?operationName", named.as_deref());
+    };
+    let hash = (fields.get("extensions"))
+        .and_then(|extensions| extensions.get("persistedQuery")?.get("sha256Hash"));
+    [
+        ("body.operationName", fields.get("operationName")),
+        ("body.method", fields.get("method")),
+        ("body.extensions.persistedQuery.sha256Hash", hash),
+    ]
+    .into_iter()
+    .find_map(|(field, value)| written(field, value.and_then(serde_json::Value::as_str)))
+}
+
+/// A value as an endpoint's condition or scope writes it: a space, `#`, `?` or `&` would
+/// end the endpoint or its condition, and a line break the row it is shown on, so they
+/// and `%` are percent-encoded.
+fn escaped(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_control() || " #%&?".contains(c) {
+            let mut bytes = [0; 4];
+            for byte in c.encode_utf8(&mut bytes).bytes() {
+                let _ = write!(out, "%{byte:02X}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Whether a path segment is plainly an identifier: digits (`42`), a UUID
@@ -145,38 +187,44 @@ pub fn endpoint(method: &str, url: &str) -> String {
     )
 }
 
-/// The captures of one method, host and path template, and what was seen of them.
+/// The captures of one method, host, path template and operation, and what was seen
+/// of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     /// As an endpoint is written: `GET api.shop.example/v1/users/{id}`, without a host
-    /// for captures that name none.
+    /// for captures that name none, and with the operation they name, if any:
+    /// `POST api.shop.example/graphql body.operationName=GetCart`.
     pub endpoint: String,
     /// Where each capture of the group is in the list grouped, in its order.
     pub captures: Vec<usize>,
     pub statuses: BTreeSet<Option<u16>>,
     pub media_types: BTreeSet<String>,
-    pub operations: BTreeSet<String>,
 }
 
-/// The captures grouped by method, host and path [`template`], in the order of their
-/// endpoints. The method is written in upper case and the host in lower case, as an
-/// endpoint compares them in any case.
+/// The captures grouped by method, host, path [`template`] and [`operation`], in the
+/// order of their endpoints. The method is written in upper case and the host in lower
+/// case, as an endpoint compares them in any case. The captures of an address that
+/// name no operation are the group of the address alone.
 #[must_use]
 pub fn group(captured: &[Indexed]) -> Vec<Group> {
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for (at, seen) in captured.iter().enumerate() {
-        let endpoint = endpoint(&seen.method, &seen.url);
+        // A query condition follows the path; a body condition follows a space.
+        let operation = match seen.operation.as_deref() {
+            Some(condition) if condition.starts_with('?') => condition.to_owned(),
+            Some(scope) => format!(" {scope}"),
+            None => String::new(),
+        };
+        let endpoint = format!("{}{operation}", endpoint(&seen.method, &seen.url));
         let group = groups.entry(endpoint.clone()).or_insert_with(|| Group {
             endpoint,
             captures: Vec::new(),
             statuses: BTreeSet::new(),
             media_types: BTreeSet::new(),
-            operations: BTreeSet::new(),
         });
         group.captures.push(at);
         group.statuses.insert(seen.status);
         group.media_types.extend(seen.media_type.clone());
-        group.operations.extend(seen.operation.clone());
     }
     groups.into_values().collect()
 }
@@ -184,6 +232,7 @@ pub fn group(captured: &[Indexed]) -> Vec<Group> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Body;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -225,12 +274,20 @@ mod tests {
     }
 
     #[test]
-    fn captures_group_by_method_host_and_template() {
+    fn captures_group_by_method_host_template_and_operation() {
         let json = Some("application/json");
-        let mut graphql = seen("POST", "https://api.shop.example/graphql", Some(200), json);
-        graphql.operation = Some("operationName=GetCart".into());
+        let address = "https://api.shop.example/graphql";
+        let mut graphql = seen("POST", address, Some(200), json);
+        graphql.operation = Some("body.operationName=GetCart".into());
         let mut add = graphql.clone();
-        add.operation = Some("operationName=AddItem".into());
+        add.operation = Some("body.operationName=AddItem".into());
+        let mut search = seen(
+            "GET",
+            &format!("{address}?operationName=Search"),
+            Some(200),
+            json,
+        );
+        search.operation = Some("?operationName=Search".into());
         let captured = [
             seen(
                 "GET",
@@ -254,6 +311,9 @@ mod tests {
             graphql.clone(),
             add,
             graphql,
+            seen("POST", address, Some(400), json),
+            search,
+            seen("GET", address, Some(200), Some("text/html")),
         ];
         let groups = group(&captured);
         let shown: Vec<(&str, &[usize])> = (groups.iter())
@@ -263,53 +323,76 @@ mod tests {
             shown,
             [
                 ("GET /v1/users/{id}", &[3][..]),
+                ("GET api.shop.example/graphql", &[9]),
+                ("GET api.shop.example/graphql?operationName=Search", &[8]),
                 ("GET api.shop.example/v1/users/me", &[2]),
                 ("GET api.shop.example/v1/users/{id}", &[0, 1]),
-                ("POST api.shop.example/graphql", &[4, 5, 6]),
+                // What names no operation is the address alone.
+                ("POST api.shop.example/graphql", &[7]),
+                (
+                    "POST api.shop.example/graphql body.operationName=AddItem",
+                    &[5]
+                ),
+                (
+                    "POST api.shop.example/graphql body.operationName=GetCart",
+                    &[4, 6]
+                ),
             ]
         );
-        assert_eq!(groups[2].statuses, BTreeSet::from([Some(200), Some(404)]));
+        assert_eq!(groups[4].statuses, BTreeSet::from([Some(200), Some(404)]));
         assert_eq!(groups[0].statuses, BTreeSet::from([None]));
         assert_eq!(
-            groups[2].media_types,
+            groups[4].media_types,
             BTreeSet::from(["application/json".to_owned()])
         );
         assert!(groups[0].media_types.is_empty());
-        let operations: Vec<&str> = groups[3].operations.iter().map(String::as_str).collect();
-        assert_eq!(
-            operations,
-            ["operationName=AddItem", "operationName=GetCart"]
-        );
         // Every endpoint a group shows parses, so an agent can file a claim on it as shown.
         assert!(groups.iter().all(|g| Endpoint::parse(&g.endpoint).is_ok()));
     }
 
     #[test]
     fn the_operation_is_what_graphql_or_json_rpc_names() {
-        let request = |body: Option<Body>| HttpRequest {
+        let request = |url: &str, body: Option<Body>| HttpRequest {
             method: "POST".into(),
-            url: "/rpc".into(),
+            url: url.into(),
             headers: Vec::new(),
             body,
         };
         let text = |text: &str| Some(Body::Text(text.into()));
-        let named = |body| operation(&request(body));
+        let named = |body| operation(&request("/rpc", body));
         assert_eq!(
             named(text(
                 r#"{"operationName": "GetCart", "query": "query GetCart { x }"}"#
             )),
-            Some("operationName=GetCart".into())
+            Some("body.operationName=GetCart".into())
         );
         assert_eq!(
             named(text(
                 r#"{"jsonrpc": "2.0", "method": "eth call#1", "id": 1}"#
             )),
-            Some("method=eth%20call%231".into())
+            Some("body.method=eth%20call%231".into())
         );
-        // An operation name wins over a method, and only a short top-level string counts.
+        // An operation name wins over a method, and only a short string counts.
         assert_eq!(
             named(text(r#"{"method": "m", "operationName": "Op"}"#)),
-            Some("operationName=Op".into())
+            Some("body.operationName=Op".into())
+        );
+        // A persisted query that names no operation is known by its hash.
+        let persisted =
+            r#"{"extensions": {"persistedQuery": {"version": 1, "sha256Hash": "ab12"}}}"#;
+        assert_eq!(
+            named(text(persisted)),
+            Some("body.extensions.persistedQuery.sha256Hash=ab12".into())
+        );
+        // GraphQL sent by GET names its operation in the query string.
+        let get = |url: &str| operation(&request(url, None));
+        assert_eq!(
+            get("/graphql?query=query%20Search%20%7B%20s%20%7D&operationName=Search"),
+            Some("?operationName=Search".into())
+        );
+        assert_eq!(
+            get("/q?operationName=a%26b%3Fc%0A"),
+            Some("?operationName=a%26b%3Fc%0A".into())
         );
         for body in [
             text(r#"{"operationName": null, "query": "{ x }"}"#),
@@ -325,17 +408,30 @@ mod tests {
         ] {
             assert_eq!(named(body.clone()), None, "{body:?}");
         }
-        // What the index shows parses back as the endpoint's scope that picks it.
-        let shown = named(text(r#"{"method": "get all"}"#)).unwrap_or_default();
-        let endpoint = format!("POST /rpc body.{shown}");
-        let exchange = HttpExchange {
-            request: request(text(r#"{"method": "get all"}"#)),
-            response: None,
-        };
-        assert!(
-            Endpoint::parse(&endpoint).is_ok_and(|e| e.matches(&exchange)),
-            "{endpoint}"
-        );
+        // A JSON body says what the request sends; its query string does not.
+        assert_eq!(operation(&request("/q?operationName=Q", text("{}"))), None);
+        assert_eq!(get("/q?query=%7B%20x%20%7D&operationName="), None);
+        // What the index shows parses back as the endpoint that picks the request.
+        for (url, body) in [
+            ("/rpc", text(r#"{"method": "get all"}"#)),
+            ("/q", text(persisted)),
+            ("/q?operationName=a%26b%3Fc%23%20d", None),
+        ] {
+            let shown = operation(&request(url, body.clone())).unwrap_or_default();
+            let path = url.split('?').next().unwrap_or_default();
+            let endpoint = match shown.strip_prefix('?') {
+                Some(condition) => format!("POST {path}?{condition}"),
+                None => format!("POST {path} {shown}"),
+            };
+            let exchange = HttpExchange {
+                request: request(url, body),
+                response: None,
+            };
+            assert!(
+                Endpoint::parse(&endpoint).is_ok_and(|e| e.matches(&exchange)),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
@@ -345,7 +441,7 @@ mod tests {
             url: "https://api.shop.example/graphql".into(),
             status: Some(200),
             media_type: Some("application/json".into()),
-            operation: Some("operationName=GetCart".into()),
+            operation: Some("body.operationName=GetCart".into()),
         };
         let stored = || -> Result<HttpExchange, ()> {
             Ok(HttpExchange {
@@ -366,6 +462,12 @@ mod tests {
         // The request line rules a capture out before anything is read.
         let other = Endpoint::parse("POST /other body.operationName=GetCart")?;
         assert_eq!(indexed.for_endpoint(&other, never), Ok(None));
+        // So does another value where the index holds the operation's name.
+        let add = Endpoint::parse("POST /graphql body.operationName=AddItem")?;
+        assert_eq!(indexed.for_endpoint(&add, never), Ok(None));
+        // A condition on another field still reads the capture.
+        let client = Endpoint::parse("POST /graphql body.client=web")?;
+        assert_eq!(indexed.for_endpoint(&client, never), Err(()));
         Ok(())
     }
 }

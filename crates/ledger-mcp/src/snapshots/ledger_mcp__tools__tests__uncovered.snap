@@ -4,16 +4,17 @@ expression: log
 ---
 ask about=uncovered
 seq 11
-uncovered: 7 of 7 endpoints, 11 of 11 captures
+uncovered: 8 of 8 endpoints, 11 of 11 captures
 uncovered  GET api.shop.example/v1/users/{id}  3 captures  status 200 404  type application/json
-uncovered  POST api.shop.example/graphql  3 captures  status 200  type application/json  body.operationName=AddItem body.operationName=GetCart
+uncovered  POST api.shop.example/graphql body.operationName=GetCart  2 captures  status 200  type application/json
 uncovered  GET api.shop.example/v1/users/me  1 capture  status 200  type application/json
 uncovered  GET shop.example/about  1 capture  status 200  type text/html
 uncovered  GET shop.example/favicon.ico  1 capture  status 200  type image/x-icon
 uncovered  GET shop.example/logo.png  1 capture  status 200  type image/png
 uncovered  GET shop.example/pricing  1 capture  status 200  type text/html
+uncovered  POST api.shop.example/graphql body.operationName=AddItem  1 capture  status 200  type application/json
 end
-next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim with all_captures=true; where one endpoint mixes pages and files or several operations, add `type=...` or `body.name=value` after its path
+next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path
 
 propose on all captures: the pages answer 200
 seq 13
@@ -39,16 +40,17 @@ dependents now on hold: 0
 
 ask about=uncovered
 seq 18
-uncovered: 4 of 7 endpoints, 6 of 11 captures
+uncovered: 5 of 8 endpoints, 7 of 11 captures
 uncovered  GET api.shop.example/v1/users/{id}  3 captures  status 200 404  type application/json
 uncovered  GET api.shop.example/v1/users/me  1 capture  status 200  type application/json
 uncovered  GET shop.example/favicon.ico  1 capture  status 200  type image/x-icon
 uncovered  GET shop.example/logo.png  1 capture  status 200  type image/png
-covered    POST api.shop.example/graphql  3 captures  status 200  type application/json  body.operationName=AddItem body.operationName=GetCart
+uncovered  POST api.shop.example/graphql body.operationName=AddItem  1 capture  status 200  type application/json
+covered    POST api.shop.example/graphql body.operationName=GetCart  2 captures  status 200  type application/json
 covered    GET shop.example/about  1 capture  status 200  type text/html
 covered    GET shop.example/pricing  1 capture  status 200  type text/html
 end
-next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim with all_captures=true; where one endpoint mixes pages and files or several operations, add `type=...` or `body.name=value` after its path
+next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path
 
 ask about=uncovered after an endpoint no row shows
 REJECTED endpoint_unknown [GET nowhere.example/]: No row of the list shows this endpoint. Next: Give `after` the endpoint on the last row of the previous page, or ask again without it.

@@ -71,16 +71,22 @@ Every new `ClaimKind` variant needs all four, in the same change:
 
 ## One place says which captures a web claim is about
 - `ledger_checkers::is_about`, through `Endpoint::mismatch`, decides it: the
-  endpoint's request line, its scope (`type=`, `body.name=value`) and the statuses
+  endpoint's request line, its scope (`type=`, `body.name=value`, `body.a.b=value`
+  for a field inside objects) and the statuses
   the claim covers. Checks, `all_captures` and `ask` all go through it. The store's
-  index may rule a capture out by what it holds; where the scope reads more than
-  the index holds, the capture itself is read. Never decide it a second way.
+  index may rule a capture out by what it holds (its request line, and the operation
+  it names against a body condition on the same field); where the scope reads more
+  than the index holds, the capture itself is read. Never decide it a second way.
+- The index writes the operation a request names as the endpoint that selects it
+  (`traffic::operation`), and `ask about=uncovered` gives each operation a row.
+  Whatever it writes there must select the captures it was read from.
 - A change to the endpoint grammar keeps every endpoint that parsed before
   reading as it did (`endpoints_written_before_scopes_read_as_they_did`).
 - A message claim (`message_schema`) is about sockets, not exchanges:
   `ledger_checkers::socket_is_about` decides which. The socket's address is the
   endpoint's request line with the method `WS`; a message counts when it is text, in
-  the claim's direction, and has every `body.name=value` field at its top level. The
+  the claim's direction, and has every `body.name=value` field, read as a request
+  body's is (`ledger_core::string_at`, so `body.a.b=value` is inside objects). The
   checker keeps exactly those messages, `all_captures` reads every socket the ledger
   holds through it, and a binary message is never read. A refutation names the socket
   and the message's place on it and what failed, never the payload.

@@ -64,7 +64,8 @@ received: 7 text, 1 binary
 ## Propose on one kind of message
 
 Write the socket as the endpoint, the direction, and what every such message has, as
-JSON Schema. Add `body.<field>=<value>` after the endpoint to keep one kind of message.
+JSON Schema. Add `body.<field>=<value>` after the endpoint to keep one kind of message;
+a field inside an object is `body.<object>.<field>=<value>`.
 Use `all_captures=true`: the ledger finds every socket the claim is about.
 
 ```

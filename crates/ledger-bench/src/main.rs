@@ -503,7 +503,8 @@ fn interactive_rows(report: &mut Report, dir: &Path, ids: &[ClaimId]) -> Res {
 }
 
 /// 10,000 exchanges of a site, its files, its API and its GraphQL operations, as the
-/// index holds them, and each as it is stored. 3,502 groups, 100 of them uncovered.
+/// index holds them, and each as it is stored. 3,510 groups, one for each of the 9
+/// operations, and 100 of them uncovered.
 fn traffic() -> (Vec<Indexed>, Vec<HttpExchange>) {
     let exchange = |method: &str, url: String, media: &str, body: Option<String>| HttpExchange {
         request: HttpRequest {
@@ -600,7 +601,7 @@ fn uncovered_rows() -> Res {
         covering.push(start.elapsed());
         (groups, open) = (grouped.len(), covered.iter().filter(|c| !**c).count());
     }
-    assert_eq!((groups, open), (3_502, 100), "the grouping did the work");
+    assert_eq!((groups, open), (3_510, 100), "the grouping did the work");
     let total: Vec<Duration> = grouping
         .iter()
         .zip(&covering)
@@ -613,7 +614,7 @@ fn uncovered_rows() -> Res {
     };
     let (total, grouping, covering) = (median(&total), median(&grouping), median(&covering));
     row(
-        "`ask about=uncovered` after the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims",
+        "`ask about=uncovered` after the index is read: 10,000 exchanges in 3,510 groups, 200 standing claims",
         &format!(
             "{:.1?}, median of 5, range {:.1?} to {:.1?}; grouping {:.1?}, coverage {:.1?}",
             total[2], total[0], total[4], grouping[2], covering[2]
