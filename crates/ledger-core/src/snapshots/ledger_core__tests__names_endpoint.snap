@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "names(main, \"GET api.shop.example/v1/cart/{id}\").sentence()"
+---
+A pattern search of the code recovered from `https://shop.example/static/js/main.4f2a.js` finds a call to `GET api.shop.example/v1/cart/{id}` (not proof that the call is made).

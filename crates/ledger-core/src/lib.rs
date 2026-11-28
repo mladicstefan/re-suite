@@ -9,6 +9,8 @@ use std::ops::Bound;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod code_facts;
+pub use code_facts::CodeFacts;
 pub mod format;
 pub use format::Format;
 pub mod session;
@@ -550,6 +552,57 @@ impl UsesTechnology {
     }
 }
 
+/// A script's recovered code calls an endpoint, as a pattern search found it. Checked on
+/// `code_facts` with the session that loaded the script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NamesEndpoint {
+    /// The script's address, without its query string.
+    pub script: String,
+    /// `[METHOD ][host]/path`; leave out the method or the host where the code states none.
+    pub endpoint: String,
+}
+
+impl NamesEndpoint {
+    /// Plain sentence shown to the human.
+    fn sentence(&self) -> String {
+        format!(
+            "A pattern search of the code recovered from `{}` finds a call to `{}` (not proof that the call is made).",
+            self.script, self.endpoint
+        )
+    }
+
+    /// The endpoint's method and host, each where it names one, and its path.
+    #[must_use]
+    pub fn parts(&self) -> Option<(Option<&str>, Option<&str>, &str)> {
+        let (method, rest) = match self.endpoint.split_once(' ') {
+            Some((method, rest)) => (Some(method), rest),
+            None => (None, self.endpoint.as_str()),
+        };
+        Endpoint::parse(&format!("{} {rest}", method.unwrap_or("GET"))).ok()?;
+        let (host, path) = rest.split_at(rest.find('/')?);
+        Some((method, (!host.is_empty()).then_some(host), path))
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        let script = !self.script.is_empty()
+            && !self
+                .script
+                .contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#');
+        if !script {
+            return Err(String::from(
+                "a names_endpoint claim needs the script's address as the session has it, without its query string",
+            ));
+        }
+        if self.endpoint.contains('?') || self.parts().is_none() {
+            return Err(String::from(
+                "a names_endpoint claim needs an endpoint written `[METHOD ][host]/path`, like `GET api.example.com/users/{id}`, with no query",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -567,6 +620,7 @@ pub enum ClaimKind {
     MemoryLayout(MemoryLayout),
     RequestSignature(RequestSignature),
     ResponseSchema(ResponseSchema),
+    NamesEndpoint(NamesEndpoint),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -605,6 +659,7 @@ impl Claim {
             ClaimKind::MemoryLayout(m) => m.type_name.as_str(),
             ClaimKind::RequestSignature(s) => s.endpoint.as_str(),
             ClaimKind::ResponseSchema(r) => r.endpoint.as_str(),
+            ClaimKind::NamesEndpoint(n) => n.script.as_str(),
         }
     }
 
@@ -625,8 +680,15 @@ impl Claim {
         // Two claims about one subject are still about different things if they name
         // different headers, statuses, functions or technologies; one does not replace the other.
         let topic = |kind: &serde_json::Value| {
-            ["header", "status", "caller", "callee", "technology"]
-                .map(|part| kind.get(part).cloned())
+            [
+                "header",
+                "status",
+                "caller",
+                "callee",
+                "technology",
+                "endpoint",
+            ]
+            .map(|part| kind.get(part).cloned())
         };
         if topic(&now) != topic(&was) {
             return None;
@@ -654,6 +716,7 @@ impl Claim {
             ClaimKind::MemoryLayout(c) => c.sentence(),
             ClaimKind::RequestSignature(c) => c.sentence(),
             ClaimKind::ResponseSchema(c) => c.sentence(),
+            ClaimKind::NamesEndpoint(c) => c.sentence(),
         }
     }
 }
@@ -1102,6 +1165,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::MemoryLayout(c) => c.admissible(),
         ClaimKind::RequestSignature(c) => c.admissible(),
         ClaimKind::ResponseSchema(c) => c.admissible(),
+        ClaimKind::NamesEndpoint(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -1136,6 +1200,8 @@ pub enum EvidenceKind {
     /// The modules a tool recovered from one script, each `artifact` evidence of its
     /// own, with the bytes of the script each came from, as [`SourceTree`].
     SourceTree,
+    /// The calls a pattern search found in one source tree, as [`CodeFacts`].
+    CodeFacts,
 }
 
 /// One function an analysis tool recovered.
@@ -3011,6 +3077,70 @@ mod tests {
             weaker.map(|r| r.weaker),
             Some(vec!["/version dropped".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_names_endpoint_claim_names_a_script_and_an_endpoint() {
+        let names = |script: &str, endpoint: &str| Claim {
+            kind: ClaimKind::NamesEndpoint(NamesEndpoint {
+                script: script.into(),
+                endpoint: endpoint.into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let main = "https://shop.example/static/js/main.4f2a.js";
+        insta::assert_snapshot!(
+            "names_endpoint",
+            names(main, "GET api.shop.example/v1/cart/{id}").sentence()
+        );
+        let parts = |endpoint: &str| {
+            let ClaimKind::NamesEndpoint(n) = names(main, endpoint).kind else {
+                return None;
+            };
+            n.parts()
+                .map(|(m, h, p)| (m.map(str::to_owned), h.map(str::to_owned), p.to_owned()))
+        };
+        let own = |m: Option<&str>, h: Option<&str>, p: &str| {
+            Some((m.map(str::to_owned), h.map(str::to_owned), p.to_owned()))
+        };
+        assert_eq!(
+            parts("GET api.shop.example/v1/cart/{id}"),
+            own(Some("GET"), Some("api.shop.example"), "/v1/cart/{id}")
+        );
+        assert_eq!(
+            parts("api.shop.example/v1/cart/{id}"),
+            own(None, Some("api.shop.example"), "/v1/cart/{id}")
+        );
+        assert_eq!(
+            parts("POST /v1/orders"),
+            own(Some("POST"), None, "/v1/orders")
+        );
+        assert_eq!(parts("/v1/orders"), own(None, None, "/v1/orders"));
+        for kept in [
+            "GET api.shop.example/v1/cart/{id}",
+            "/v1/orders",
+            "127.0.0.1:8080/api",
+        ] {
+            assert!(admit(names(main, kept)).is_ok(), "{kept}");
+        }
+        let refused = [
+            names("", "GET /v1/cart"),
+            names(main, ""),
+            names(main, " "),
+            names(&format!("{main}?v=s3cret"), "GET /v1/cart"),
+            names("main js", "GET /v1/cart"),
+            names(main, "GET"),
+            names(main, "get /v1/cart"),
+            names(main, "GET /v1/cart?page"),
+            names(main, "GET api.shop.example"),
+            names(main, "GET /v1/cart x"),
+        ];
+        for claim in refused {
+            assert!(admit(claim.clone()).is_err(), "{claim:?}");
+        }
+        // Another endpoint named by the same script is another finding.
+        let cart = names(main, "GET api.shop.example/v1/cart/{id}");
+        assert_eq!(names(main, "POST /v1/orders").revision_of(&cart), None);
     }
 
     /// The definition of status, as plain recursion. Exponential on shared premises.

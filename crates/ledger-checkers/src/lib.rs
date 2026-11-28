@@ -10,11 +10,12 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
+use ledger_core::code_facts::{Named, fits, named_in, same_shape};
 use ledger_core::{
-    BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, Counterexample, Endpoint, EvidenceId,
-    EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest, MemoryLayout,
-    RequestSignature, ResponseSchema, SigAlgorithm, SigEncoding, SignedPart, TechnologyFacts,
-    Verdict,
+    BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
+    EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
+    MemoryLayout, NamesEndpoint, RequestSignature, ResponseSchema, Session, SigAlgorithm,
+    SigEncoding, SignedPart, TechnologyFacts, Verdict,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -1030,9 +1031,142 @@ fn read_on<'f>(
         .map(|(_, found)| found)
 }
 
+/// Checks a `names_endpoint` claim on the calls a search found in a script's code.
+pub struct NamesEndpointChecker {
+    /// The scripts the sessions given with the facts loaded from the claim's address,
+    /// by their source.
+    pub loaded: BTreeSet<EvidenceId>,
+}
+
+/// What one search found for a claimed endpoint.
+enum Reading {
+    Found,
+    /// The code names the path but not what the claim states besides it.
+    Unclear(String),
+    Missing(String),
+}
+
+/// Most addresses a refutation lists as the nearest the code does name.
+const NEAREST: usize = 3;
+
+/// Whether a segment of a claimed path is a parameter, `{name}`, which stands for any.
+fn is_parameter(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with('}')
+}
+
+fn reading(claim: &NamesEndpoint, facts: &CodeFacts) -> Reading {
+    let Some((method, host, path)) = claim.parts() else {
+        return Reading::Missing(format!("`{}` is not an endpoint", claim.endpoint));
+    };
+    let mut named = named_in(facts, &claim.script);
+    let segment = |code: &str, claimed: &str| is_parameter(claimed) || fits(code, claimed);
+    let host_of = |n: &Named| match (host, &n.host) {
+        (None, _) => Some(true),
+        (Some(h), Some(c)) => Some(fits(&c.to_ascii_lowercase(), &h.to_ascii_lowercase())),
+        (Some(_), None) => None,
+    };
+    let method_of = |n: &Named| match (method, n.method) {
+        (None, _) => Some(true),
+        (Some(m), Some(c)) => Some(m.eq_ignore_ascii_case(c)),
+        (Some(_), None) => None,
+    };
+    let mut unclear = None;
+    for n in named.iter().filter(|n| same_shape(&n.path, path, segment)) {
+        match (host_of(n), method_of(n)) {
+            (Some(true), Some(true)) => return Reading::Found,
+            (Some(false), _) | (_, Some(false)) => {}
+            (host, _) if unclear.is_none() => {
+                unclear = Some((n, if host.is_none() { "host" } else { "method" }));
+            }
+            _ => {}
+        }
+    }
+    if let Some((n, what)) = unclear {
+        let at = n
+            .calls
+            .first()
+            .map_or_else(String::new, |c| format!(" at {}", c.at()));
+        return Reading::Unclear(format!(
+            "the code names `{}`{at}, which states no {what}: claim it without one",
+            n.shown()
+        ));
+    }
+    if named.is_empty() {
+        return Reading::Missing(format!(
+            "the search found {} calls in this code and none to an address it writes out",
+            facts.found()
+        ));
+    }
+    // The nearest share the claim's host, then the most leading segments of its path,
+    // then its number of segments.
+    named.sort_by_key(|n| {
+        let leading = (n.path.split('/').zip(path.split('/')))
+            .take_while(|(code, claimed)| segment(code, claimed))
+            .count();
+        let long = n.path.split('/').count() == path.split('/').count();
+        std::cmp::Reverse((host_of(n) == Some(true), leading, long))
+    });
+    let nearest: Vec<String> = (named.iter().take(NEAREST))
+        .map(|n| {
+            let at = n
+                .calls
+                .first()
+                .map_or_else(String::new, |c| format!(" at {}", c.at()));
+            format!("`{}`{at}", n.shown())
+        })
+        .collect();
+    Reading::Missing(format!(
+        "the code names no call to `{}`; nearest: {}",
+        claim.endpoint,
+        nearest.join(", ")
+    ))
+}
+
+impl Checker<'_> for NamesEndpointChecker {
+    const ID: &'static str = "names_endpoint";
+    const VERSION: u32 = 1;
+    type Claim = NamesEndpoint;
+    type Evidence = CodeFacts;
+
+    fn check(
+        &self,
+        claim: &Self::Claim,
+        evidence: &[Item<CodeFacts>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        // Facts of another script, or of one no session says was at this address, are not about the claim.
+        if let Some(other) = evidence
+            .iter()
+            .find(|it| !self.loaded.contains(it.data.script()))
+        {
+            return Err(CheckError::NotApplicable(
+                other.id.clone(),
+                format!(
+                    "facts of a script that no session given with them loaded from `{}`",
+                    claim.script
+                ),
+            ));
+        }
+        let verdict = replay(evidence, deadline, |facts| match reading(claim, facts) {
+            Reading::Missing(detail) => Err(detail),
+            Reading::Found | Reading::Unclear(_) => Ok(()),
+        });
+        let unclear = |facts: &CodeFacts| match reading(claim, facts) {
+            Reading::Unclear(reason) => Some(reason),
+            _ => None,
+        };
+        if matches!(verdict, Verdict::Held { .. })
+            && let Some(reason) = evidence.iter().find_map(|it| unclear(&it.data))
+        {
+            return Ok(Verdict::Inconclusive { reason });
+        }
+        Ok(verdict)
+    }
+}
+
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 14] = [
+pub const CHECKERS: [(&str, u32); 15] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1047,6 +1181,7 @@ pub const CHECKERS: [(&str, u32); 14] = [
     (MemoryLayoutChecker::ID, MemoryLayoutChecker::VERSION),
     (SignatureChecker::ID, SignatureChecker::VERSION),
     (SchemaChecker::ID, SchemaChecker::VERSION),
+    (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1057,6 +1192,7 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::Format(_) => (FormatChecker::ID, FormatChecker::VERSION),
         ClaimKind::CallEdge(_) => (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
         ClaimKind::UsesTechnology(_) => (TechnologyChecker::ID, TechnologyChecker::VERSION),
+        ClaimKind::NamesEndpoint(_) => (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
         ClaimKind::ResponseHeader(_) => (ResponseHeaderChecker::ID, ResponseHeaderChecker::VERSION),
         ClaimKind::StringTable(_) => (StringTableChecker::ID, StringTableChecker::VERSION),
         ClaimKind::TaggedRecords(_) => (TaggedRecordsChecker::ID, TaggedRecordsChecker::VERSION),
@@ -1147,7 +1283,8 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
         | ClaimKind::StringTable(_)
         | ClaimKind::Format(_)
         | ClaimKind::CallEdge(_)
-        | ClaimKind::UsesTechnology(_) => None,
+        | ClaimKind::UsesTechnology(_)
+        | ClaimKind::NamesEndpoint(_) => None,
     }
 }
 
@@ -1495,6 +1632,30 @@ pub fn check_claim(
         ClaimKind::UsesTechnology(c) => {
             let facts = facts(EvidenceKind::TechnologyFacts, evidence);
             run(&TechnologyChecker, id, c, facts, limit)
+        }
+        ClaimKind::NamesEndpoint(c) => {
+            // The sessions say which script was at the claim's address; the facts are of one script.
+            let (sessions, facts): (Vec<Raw<'_>>, Vec<Raw<'_>>) =
+                (evidence.iter().cloned()).partition(|(_, kind, _)| *kind == EvidenceKind::Session);
+            let mut loaded = BTreeSet::new();
+            for (session, _, bytes) in &sessions {
+                let record = Session::read(bytes)
+                    .map_err(|why| CheckError::Malformed(session.clone(), why))?;
+                let there =
+                    |address: &str| address.split(['?', '#']).next() == Some(c.script.as_str());
+                let scripts = record
+                    .scripts()
+                    .iter()
+                    .filter(|s| there(s.address.as_str()));
+                loaded.extend(scripts.map(|s| s.source.clone()));
+            }
+            let facts = decode(
+                EvidenceKind::CodeFacts,
+                CodeFacts::MAX,
+                &facts,
+                CodeFacts::read,
+            );
+            run(&NamesEndpointChecker { loaded }, id, c, facts, limit)
         }
         ClaimKind::ResponseHeader(c) => run(
             &ResponseHeaderChecker,
@@ -2872,6 +3033,121 @@ mod tests {
             ),
             Err(CheckError::WrongEvidence(EvidenceKind::HttpExchange))
         ));
+        Ok(())
+    }
+
+    /// Facts of four calls in `the bundle`, the script a session loaded from
+    /// `main.4f2a.js`.
+    fn bundle_facts() -> Result<CodeFacts, String> {
+        use ledger_core::code_facts::Call;
+        use ledger_core::source_tree::ModulePath;
+        let call = |line: u32, method: Option<&str>, template: &str| -> Result<Call, String> {
+            Ok(Call {
+                module: ModulePath::new("module-318.js")?,
+                line: std::num::NonZeroU32::new(line).ok_or("line 0")?,
+                column: std::num::NonZeroU32::MIN,
+                rule: "fetch".into(),
+                method: method.map(Into::into),
+                address: format!("`{template}`"),
+                template: Some(template.into()),
+            })
+        };
+        let tool = ledger_core::ToolRef {
+            id: "ast-grep".into(),
+            version: "0.51.3, rules 0".into(),
+        };
+        let cart = "https://api.shop.example/v1/cart/{}";
+        let avatar = "https://api.shop.example/v1/user/{}/avatar";
+        let calls = vec![
+            call(3, Some("GET"), cart)?,
+            call(6, None, "https://api.shop.example/v1/orders")?,
+            call(9, Some("GET"), "/v1/search/{}.json")?,
+            call(12, Some("GET"), avatar)?,
+        ];
+        CodeFacts::new(
+            tool,
+            EvidenceId::of(b"tree"),
+            EvidenceId::of(b"the bundle"),
+            calls,
+        )
+    }
+
+    #[test]
+    fn a_names_endpoint_claim_holds_on_the_calls_the_search_found_in_its_script()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let main = "https://shop.example/static/js/main.4f2a.js";
+        let capture = |source: &str| {
+            let lines = [
+                serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}),
+                serde_json::json!({"script": {"address": format!("{main}?v=s3cret"), "source": source}}),
+            ];
+            Session::from_capture(lines.map(|l| l.to_string()).join("\n").as_bytes())
+        };
+        let (session, other) = (
+            capture("the bundle")?.record,
+            capture("another bundle")?.record,
+        );
+        let facts = bundle_facts()?;
+        let stored = serde_json::to_vec(&facts)?;
+        let check = |endpoint: &str, sessions: &[&[u8]]| {
+            let claim = ClaimKind::NamesEndpoint(NamesEndpoint {
+                script: main.into(),
+                endpoint: endpoint.into(),
+            });
+            let mut evidence = vec![(
+                EvidenceId::of(&stored),
+                EvidenceKind::CodeFacts,
+                &stored[..],
+            )];
+            evidence.extend(
+                sessions
+                    .iter()
+                    .map(|s| (EvidenceId::of(s), EvidenceKind::Session, *s)),
+            );
+            let limit = Duration::from_secs(5);
+            match check_claim(&ClaimId::of(b"c"), &claim, &evidence, limit) {
+                Ok(Verdict::Held { .. }) => String::from("held"),
+                Ok(Verdict::Refuted { counterexample }) => counterexample.detail,
+                Ok(Verdict::Inconclusive { reason }) => format!("inconclusive: {reason}"),
+                Err(e @ CheckError::NotApplicable(..)) => format!("not applicable: {e}"),
+                Err(e) => format!("error: {e}"),
+            }
+        };
+        let given = [&session[..]];
+        for held in [
+            "GET api.shop.example/v1/cart/{id}",
+            "GET API.shop.example/v1/cart/me",
+            "api.shop.example/v1/cart/{id}",
+            "/v1/cart/{id}",
+            "api.shop.example/v1/orders",
+            "GET /v1/search/{query}",
+            "/v1/search/shoes.json",
+        ] {
+            assert_eq!(check(held, &given), "held", "{held}");
+        }
+        assert_eq!(
+            check("GET api.shop.example/v1/users/{id}", &given),
+            "the code names no call to `GET api.shop.example/v1/users/{id}`; nearest: `GET api.shop.example/v1/cart/{}` at module-318.js:3:1, `api.shop.example/v1/orders` at module-318.js:6:1, `GET api.shop.example/v1/user/{}/avatar` at module-318.js:12:1"
+        );
+        // A method the code states otherwise is no match; one it does not state is unknown.
+        assert!(
+            check("DELETE api.shop.example/v1/cart/{id}", &given)
+                .starts_with("the code names no call to `DELETE ")
+        );
+        assert_eq!(
+            check("POST api.shop.example/v1/orders", &given),
+            "inconclusive: the code names `api.shop.example/v1/orders` at module-318.js:6:1, which states no method: claim it without one"
+        );
+        assert_eq!(
+            check("GET shop.example/v1/search/{q}", &given),
+            "inconclusive: the code names `GET /v1/search/{}.json` at module-318.js:9:1, which states no host: claim it without one"
+        );
+        // Facts of another script than the one the session loaded from the address, or
+        // with no session to say which script was there, are not about the claim.
+        let elsewhere = |sessions: &[&[u8]]| check("GET api.shop.example/v1/cart/{id}", sessions);
+        assert!(elsewhere(&[&other[..]]).starts_with("not applicable: "));
+        assert!(elsewhere(&[]).starts_with("not applicable: "));
+        assert_eq!(elsewhere(&[&other[..], &session[..]]), "held");
         Ok(())
     }
 

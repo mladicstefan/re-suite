@@ -89,6 +89,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::Format(c) => &c.type_name,
         ClaimKind::CallEdge(c) => &c.binary,
         ClaimKind::UsesTechnology(c) => &c.host,
+        ClaimKind::NamesEndpoint(c) => &c.script,
         ClaimKind::RequestSignature(c) => &c.endpoint,
         ClaimKind::RequestHeader(c) => &c.endpoint,
         ClaimKind::RequestBodySchema(c) => &c.endpoint,
