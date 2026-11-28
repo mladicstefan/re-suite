@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
+use ledger_core::traffic::Indexed;
 use ledger_core::{CoreError, Event, EvidenceId, EvidenceKind, HttpExchange, Ledger};
 use rusqlite::{Connection, OpenFlags, params};
 
 /// Bumped by every schema change; each bump needs a forward migration and a
 /// ledger file of the old version under `tests/fixtures`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// Jobs waiting for the writer. A full queue blocks the producer.
 const QUEUE: usize = 1024;
@@ -60,7 +61,9 @@ CREATE TABLE evidence (
     added_seq INTEGER NOT NULL,
     method    TEXT,
     url       TEXT,
-    status    INTEGER
+    status    INTEGER,
+    media_type TEXT,
+    operation TEXT
 ) WITHOUT ROWID;
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
@@ -69,14 +72,15 @@ CREATE TRIGGER events_no_delete BEFORE DELETE ON events
 CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 ";
 
 /// Forward-only migrations: entry `n` takes a file from schema version `n + 1` to `n + 2`.
 /// Version 2 indexes HTTP evidence by its request line; rows from version 1 stay unindexed.
 /// Version 3 refuses an insert over an existing event, which a REPLACE does without a
-/// DELETE trigger firing.
-const MIGRATIONS: [&str; 2] = [
+/// DELETE trigger firing. Version 4 indexes the response's media type and the operation
+/// a request body names, and reads every capture indexed before it again ([`REINDEX`]).
+const MIGRATIONS: [&str; 3] = [
     "
 ALTER TABLE evidence ADD COLUMN method TEXT;
 ALTER TABLE evidence ADD COLUMN url TEXT;
@@ -89,7 +93,15 @@ CREATE TRIGGER events_no_replace BEFORE INSERT ON events
     BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
 PRAGMA user_version = 3;
 ",
+    "
+ALTER TABLE evidence ADD COLUMN media_type TEXT;
+ALTER TABLE evidence ADD COLUMN operation TEXT;
+PRAGMA user_version = 4;
+",
 ];
+
+/// The migration whose transaction also indexes again every capture indexed before it.
+const REINDEX: usize = 2;
 
 /// The ledger as of event `seq`. Never changes once published.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -111,19 +123,11 @@ impl Deref for Evidence {
 
 type Job = (Work, flume::Sender<Result<i64, StoreError>>);
 
-/// What a stored HTTP exchange is a capture of: the index key for finding evidence by endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestLine {
-    pub method: String,
-    pub url: String,
-    /// `None` if the request was never answered.
-    pub status: Option<u16>,
-}
-
 enum Work {
     Events(Vec<Event>),
-    /// Hash, kind, size and request line of a file already in the evidence directory.
-    Evidence(EvidenceId, EvidenceKind, i64, Option<RequestLine>),
+    /// Hash, kind, size and, for a capture, what the index holds of it, of a file
+    /// already in the evidence directory.
+    Evidence(EvidenceId, EvidenceKind, i64, Option<Indexed>),
 }
 
 pub struct Store {
@@ -180,16 +184,22 @@ impl Store {
         if conn.query_one(objects, [], |r| r.get::<_, i64>(0))? == 0 {
             atomically(&conn, SCHEMA)?;
         }
+        let evidence_dir = sidecar(path, ".evidence");
         // Each migration is one transaction, so a crash leaves a whole version either way.
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let done = usize::try_from(version)
             .unwrap_or(usize::MAX)
             .saturating_sub(1);
-        for migration in MIGRATIONS.iter().skip(done).filter(|_| version >= 1) {
-            atomically(&conn, migration)?;
+        let migrations = MIGRATIONS.iter().enumerate().skip(done);
+        for (at, migration) in migrations.filter(|_| version >= 1) {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(migration)?;
+            if at == REINDEX {
+                reindex(&tx, &evidence_dir)?;
+            }
+            tx.commit()?;
         }
         let live = Arc::new(load(&conn)?);
-        let evidence_dir = sidecar(path, ".evidence");
         ledger_os::create_private_dir(&evidence_dir)?;
         let published = Arc::new(RwLock::new(Arc::clone(&live)));
         let (tx, rx) = flume::bounded(QUEUE);
@@ -284,15 +294,11 @@ impl Store {
     ) -> Result<EvidenceId, StoreError> {
         let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
         // An exchange that does not parse is still stored; its checker will say what is wrong.
-        let line = (kind == EvidenceKind::HttpExchange)
+        let indexed = (kind == EvidenceKind::HttpExchange)
             .then(|| serde_json::from_slice::<HttpExchange>(bytes).ok())
             .flatten()
-            .map(|exchange| RequestLine {
-                method: exchange.request.method,
-                url: exchange.request.url,
-                status: exchange.response.map(|r| r.status),
-            });
-        self.call(Work::Evidence(id.clone(), kind, size, line))?;
+            .map(|exchange| Indexed::of(&exchange));
+        self.call(Work::Evidence(id.clone(), kind, size, indexed))?;
         Ok(id)
     }
 
@@ -305,21 +311,23 @@ impl Store {
         &self,
         after: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<(String, RequestLine)>, StoreError> {
+    ) -> Result<Vec<(String, Indexed)>, StoreError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&self.path, flags)?;
         let mut stmt = conn.prepare(
-            "SELECT hash, method, url, status FROM evidence
+            "SELECT hash, method, url, status, media_type, operation FROM evidence
              WHERE method IS NOT NULL AND hash > ?1 ORDER BY hash LIMIT ?2",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = stmt.query_map(params![after.unwrap_or(""), limit], |r| {
-            let line = RequestLine {
+            let indexed = Indexed {
                 method: r.get(1)?,
                 url: r.get(2)?,
                 status: r.get(3)?,
+                media_type: r.get(4)?,
+                operation: r.get(5)?,
             };
-            Ok((r.get(0)?, line))
+            Ok((r.get(0)?, indexed))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -415,6 +423,29 @@ impl Drop for Store {
             tracing::error!("ledger writer panicked");
         }
     }
+}
+
+/// Indexes again, inside the migration's transaction, what the response and the body
+/// of every indexed capture say, read from its file. A capture whose file is gone or
+/// no longer reads keeps the index it had, and its checks say what is wrong.
+fn reindex(tx: &Connection, evidence_dir: &Path) -> Result<(), StoreError> {
+    let mut hashes = tx.prepare("SELECT hash FROM evidence WHERE method IS NOT NULL")?;
+    let hashes: Vec<String> = (hashes.query_map([], |r| r.get(0))?).collect::<Result<_, _>>()?;
+    let update = "UPDATE evidence SET media_type = ?2, operation = ?3 WHERE hash = ?1";
+    let mut update = tx.prepare(update)?;
+    for hash in hashes {
+        let Ok(id) = serde_json::from_value::<EvidenceId>(serde_json::Value::String(hash)) else {
+            continue;
+        };
+        let Ok(Some(bytes)) = read_evidence(evidence_dir, &id, &Verified::default()) else {
+            continue;
+        };
+        if let Ok(exchange) = serde_json::from_slice::<HttpExchange>(&bytes) {
+            let indexed = Indexed::of(&exchange);
+            update.execute(params![id.as_str(), indexed.media_type, indexed.operation])?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs `sql` as one transaction, so a crash or a failing statement leaves none of it.
@@ -593,19 +624,19 @@ fn stage(
     }
     if let Some((id, size, about)) = evidence {
         // `path` is relative to the evidence directory, so the ledger can be moved.
-        let index = "INSERT INTO evidence (hash, path, size, added_seq, method, url, status)
-                     VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6)";
-        let (method, url, status) = match about {
-            Some(request) => (Some(request.method), Some(request.url), request.status),
-            None => (None, None, None),
-        };
+        let index = "INSERT INTO evidence
+                         (hash, path, size, added_seq, method, url, status, media_type, operation)
+                     VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        let about = about.as_ref();
         (tx.prepare_cached(index)?).execute(params![
             id.as_str(),
             size,
             next.seq,
-            method,
-            url,
-            status
+            about.map(|a| &a.method),
+            about.map(|a| &a.url),
+            about.and_then(|a| a.status),
+            about.and_then(|a| a.media_type.as_ref()),
+            about.and_then(|a| a.operation.as_ref()),
         ])?;
     }
     Ok(Ok(()))
@@ -771,6 +802,37 @@ mod tests {
             assert_eq!(listed[0].0, id.as_str());
             assert_eq!(listed[0].1.status, Some(200));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn captures_indexed_before_version_4_are_indexed_again_by_what_they_say() -> TestResult {
+        // Written once by `file_one_of_each` and one GraphQL capture at version 3.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("l.db");
+        fs::copy(fixtures.join("v3.db"), &db)?;
+        let evidence = sidecar(&db, ".evidence");
+        fs::create_dir(&evidence)?;
+        for file in fs::read_dir(fixtures.join("v3.db.evidence"))? {
+            let file = file?;
+            fs::copy(file.path(), evidence.join(file.file_name()))?;
+        }
+        assert_eq!(statuses(&replay(&db)?.ledger), one_of_each()?);
+        let store = Store::open(&db)?;
+        assert_eq!(statuses(&store.snapshot().ledger), one_of_each()?);
+        let listed = store.http_evidence(None, 10)?;
+        assert_eq!(listed.len(), 1);
+        let indexed = &listed[0].1;
+        assert_eq!(
+            (indexed.method.as_str(), indexed.status),
+            ("POST", Some(200))
+        );
+        assert_eq!(indexed.media_type.as_deref(), Some("application/json"));
+        assert_eq!(indexed.operation.as_deref(), Some("operationName=GetCart"));
+        let version: i64 =
+            Connection::open(&db)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
         Ok(())
     }
 

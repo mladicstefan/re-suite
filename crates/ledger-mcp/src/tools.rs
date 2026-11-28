@@ -2,6 +2,7 @@
 //! agent reads is produced here: short, paged, and stamped with the sequence
 //! number it was computed at.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::io::Read as _;
@@ -10,18 +11,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ledger_checkers::{
-    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, endpoint_of, har_exchanges,
-    is_about,
+    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
+    har_exchanges, is_about,
 };
 use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::session::{Script, SourceMap};
 use ledger_core::source_tree::Split;
+use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
     BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CodeFacts, CoreError, Endpoint,
-    Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, HttpResponse, Ledger, Session,
-    SourceTree, Status, TechnologyFacts, Verdict, admit,
+    Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, Ledger, Session, SourceTree,
+    Status, TechnologyFacts, Verdict, admit,
 };
-use ledger_store::{RequestLine, Snapshot, Store, StoreError};
+use ledger_store::{Snapshot, Store, StoreError};
 use schemars::JsonSchema;
 
 use crate::playbooks;
@@ -498,46 +500,32 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
 }
 
 /// An indexed capture as `endpoint` needs it to say whether the capture belongs to it:
-/// the request line and status the index holds, or, for an endpoint with a scope, the
-/// stored capture itself. `None` when the request line already rules it out.
+/// what the index holds, or, for an endpoint that reads the body, the stored capture
+/// itself. `None` when the request line already rules it out.
 fn capture_for(
     store: &Store,
     ledger: &Ledger,
     endpoint: &Endpoint<'_>,
     id: &str,
-    line: &RequestLine,
+    indexed: &Indexed,
 ) -> Result<Option<HttpExchange>, Rejection> {
-    if !endpoint.matches_line(&line.method, &line.url) {
-        return Ok(None);
-    }
-    if endpoint.scope().is_empty() {
-        return Ok(Some(HttpExchange {
-            request: HttpRequest {
-                method: line.method.clone(),
-                url: line.url.clone(),
-                headers: Vec::new(),
-                body: None,
-            },
-            response: line.status.map(|status| HttpResponse {
-                status,
-                headers: Vec::new(),
-                body: None,
-            }),
-        }));
-    }
+    indexed.for_endpoint(endpoint, || stored_exchange(store, ledger, id))
+}
+
+/// The stored capture `id`, read and parsed.
+fn stored_exchange(store: &Store, ledger: &Ledger, id: &str) -> Result<HttpExchange, Rejection> {
     let id = only(ledger.evidence_starting(id), id, unknown_evidence)?;
     let bytes = store
         .evidence(id)?
         .ok_or_else(|| unknown_evidence(id.as_str()))?;
-    let exchange = rmcp::serde_json::from_slice(&bytes).map_err(|_| {
+    rmcp::serde_json::from_slice(&bytes).map_err(|_| {
         reject(
             "evidence_malformed",
             id,
             "The file is not in the format its kind requires.",
             "Tell the human: an indexed capture no longer reads.",
         )
-    })?;
-    Ok(Some(exchange))
+    })
 }
 
 /// Which fixed question `ask` answers.
@@ -561,6 +549,8 @@ pub enum About {
     /// Which playbooks apply to what this ledger holds; with `subject`, the text of
     /// the playbook of that id.
     Playbooks,
+    /// Which captured endpoints no claim covers yet, most captures first.
+    Uncovered,
 }
 
 /// Whether a claim belongs in the list being asked for.
@@ -612,6 +602,7 @@ pub fn ask(
             return Ok(stamp(&snapshot, &answer));
         }
         About::OnHold => Box::new(|_, _, status| status == Status::Blocked),
+        About::Uncovered => return uncovered(store, &snapshot, after),
         About::Affected => {
             let id = find_claim(ledger, claim.ok_or_else(|| needs("affected", "claim"))?)?;
             let affected: BTreeSet<&ClaimId> = ledger.dependents(&id).into_iter().collect();
@@ -648,6 +639,147 @@ pub fn ask(
         _ => out.push_str("end"),
     }
     Ok(stamp(&snapshot, &out))
+}
+
+/// The longest endpoint shown in a row of `ask about=uncovered`. A captured path is
+/// untrusted and can be long; what is shown is also what `after` takes back.
+const SHOWN_ENDPOINT: usize = 200;
+/// Statuses and media types listed in a row before the rest are counted.
+const LISTED_VALUES: usize = 3;
+/// Operations listed in a row; past this many only their number is.
+const FEW_OPERATIONS: usize = 5;
+
+/// Captured endpoints grouped by method, host and path template, those no claim
+/// covers first and most captures first, one page at a time. A claim covers a group
+/// when it is about one of its captures and is neither refuted nor withdrawn.
+fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<String, Rejection> {
+    let ledger = &snapshot.ledger;
+    let (mut ids, mut captured) = (Vec::new(), Vec::new());
+    let mut cursor: Option<String> = None;
+    loop {
+        let chunk = store.http_evidence(cursor.as_deref(), 500)?;
+        let more = chunk.len() == 500;
+        cursor = chunk.last().map(|(id, _)| id.clone());
+        for (id, indexed) in chunk {
+            ids.push(id);
+            captured.push(indexed);
+        }
+        if !more {
+            break;
+        }
+    }
+    let groups = traffic::group(&captured);
+    let standing: Vec<&ClaimKind> = (ledger.claims().zip(ledger.statuses()))
+        .filter(|(_, (_, status))| !matches!(status, Status::Refuted | Status::Retracted))
+        .map(|((_, claim), _)| &claim.kind)
+        .collect();
+    let covered = covered(&groups, &captured, &standing, |at| {
+        stored_exchange(store, ledger, &ids[at])
+    })?;
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by_key(|&g| {
+        (
+            covered[g],
+            Reverse(groups[g].captures.len()),
+            &groups[g].endpoint,
+        )
+    });
+    let shown = |g: usize| cut(&groups[g].endpoint, SHOWN_ENDPOINT);
+    let from = match after {
+        None => 0,
+        Some(text) => order.iter().position(|&g| shown(g) == text).map(|at| at + 1).ok_or_else(|| {
+            reject(
+                "endpoint_unknown",
+                text,
+                "No row of the list shows this endpoint.",
+                "Give `after` the endpoint on the last row of the previous page, or ask again without it.",
+            )
+        })?,
+    };
+    let open: Vec<usize> = order.iter().copied().filter(|&g| !covered[g]).collect();
+    let open_captures: usize = open.iter().map(|&g| groups[g].captures.len()).sum();
+    let mut out = format!(
+        "uncovered: {} of {} endpoints, {open_captures} of {} captures\n",
+        open.len(),
+        groups.len(),
+        captured.len()
+    );
+    let page: Vec<usize> = order.iter().copied().skip(from).take(PAGE).collect();
+    for &g in &page {
+        let _ = writeln!(out, "{}", group_row(&groups[g], &shown(g), covered[g]));
+    }
+    match (page.last(), order.len() > from + PAGE) {
+        (Some(&last), true) => {
+            let _ = writeln!(out, "more: ask again with after={}", shown(last));
+        }
+        (None, _) => out.push_str("nothing\n"),
+        _ => out.push_str("end\n"),
+    }
+    out.push_str(if open.is_empty() {
+        "next: no captured endpoint is left uncovered"
+    } else {
+        "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim with all_captures=true; where one endpoint mixes pages and files or several operations, add `type=...` or `body.name=value` after its path"
+    });
+    Ok(stamp(snapshot, &out))
+}
+
+/// `text` cut to `max` characters, with `…` where it was cut.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+/// One row of `ask about=uncovered`: whether a claim covers the group, its endpoint,
+/// how many captures it has and what was seen of them, each list bounded.
+fn group_row(group: &traffic::Group, endpoint: &str, covered: bool) -> String {
+    let listed = |values: Vec<String>| {
+        let more = values.len().saturating_sub(LISTED_VALUES);
+        let mut text = values
+            .into_iter()
+            .take(LISTED_VALUES)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if more > 0 {
+            let _ = write!(text, " and {more} more");
+        }
+        text
+    };
+    let statuses = (group.statuses.iter())
+        .map(|s| s.map_or_else(|| "none".to_owned(), |s| s.to_string()))
+        .collect();
+    let captures = match group.captures.len() {
+        1 => "1 capture".to_owned(),
+        n => format!("{n} captures"),
+    };
+    let mut row = format!(
+        "{:<9}  {endpoint}  {captures}  status {}",
+        if covered { "covered" } else { "uncovered" },
+        listed(statuses)
+    );
+    if !group.media_types.is_empty() {
+        let _ = write!(
+            row,
+            "  type {}",
+            listed(group.media_types.iter().cloned().collect())
+        );
+    }
+    match group.operations.len() {
+        0 => {}
+        n if n <= FEW_OPERATIONS => {
+            let named: Vec<String> = group
+                .operations
+                .iter()
+                .map(|o| format!("body.{o}"))
+                .collect();
+            let _ = write!(row, "  {}", named.join(" "));
+        }
+        n => {
+            let _ = write!(row, "  {n} operations");
+        }
+    }
+    row
 }
 
 /// One page of the indexed captures whose request line belongs to `endpoint`.
@@ -1847,6 +1979,140 @@ mod tests {
         assert_eq!(html.matches("evidence ").count(), 2, "{html}");
         let add = listed("POST api.shop.example/graphql body.operationName=AddItem")?;
         assert_eq!(add.matches("evidence ").count(), 1, "{add}");
+        Ok(())
+    }
+
+    #[test]
+    fn uncovered_endpoints_come_first_and_a_refuted_claim_covers_nothing() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let har = pages_files_and_operations(dir.path())?;
+        add_evidence(&store, EvidenceKind::HttpExchange, &har).map_err(|r| r.to_string())?;
+        let user = |id: &str, status: u16| {
+            rmcp::serde_json::json!({
+                "request": {"method": "GET", "url": format!("https://api.shop.example/v1/users/{id}?token=s3cret"), "headers": []},
+                "response": {"status": status, "headers": [{"name": "Content-Type", "value": "application/json"}], "content": {"text": "{}"}},
+            })
+        };
+        let users = rmcp::serde_json::json!({"log": {"entries": [
+            user("42", 200), user("7", 200), user("3f2b8c1e-9d4a-4b6e-8f00-1a2b3c4d5e6f", 404), user("me", 200),
+        ]}});
+        let file = dir.path().join("users.har");
+        std::fs::write(&file, users.to_string())?;
+        let path = file.to_str().ok_or("path")?;
+        add_evidence(&store, EvidenceKind::HttpExchange, path).map_err(|r| r.to_string())?;
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+            text
+        };
+        let ask_uncovered = |after| ask(&store, About::Uncovered, None, None, after);
+        say("ask about=uncovered", ask_uncovered(None));
+        let claim = |kind| Claim {
+            kind,
+            premises: BTreeSet::new(),
+        };
+        let statuses = |endpoint: &str, statuses: &[u16]| {
+            claim(ClaimKind::StatusSet(ledger_core::StatusSet {
+                endpoint: endpoint.into(),
+                statuses: statuses.iter().copied().collect(),
+            }))
+        };
+        say(
+            "propose on all captures: the pages answer 200",
+            propose_on_all(
+                &store,
+                statuses("GET shop.example/{page} type=text/html", &[200]),
+            ),
+        );
+        say(
+            "propose on all captures: the users answer only 200, which a 404 refutes",
+            propose_on_all(
+                &store,
+                statuses("GET api.shop.example/v1/users/{id}", &[200]),
+            ),
+        );
+        say(
+            "propose without evidence: GetCart requests carry content-type",
+            propose(
+                &store,
+                claim(ClaimKind::RequestHeader(ledger_core::RequestHeader {
+                    endpoint: "POST api.shop.example/graphql body.operationName=GetCart".into(),
+                    header: "content-type".into(),
+                    value: rmcp::serde_json::Value::Bool(true),
+                })),
+                &[],
+            ),
+        );
+        let me = say(
+            "propose without evidence, then retract: /users/me answers 200",
+            propose(
+                &store,
+                statuses("GET api.shop.example/v1/users/me", &[200]),
+                &[],
+            ),
+        );
+        say(
+            "retract it",
+            retract(&store, id_in(&me), "a second look".into()),
+        );
+        say("ask about=uncovered", ask_uncovered(None));
+        say(
+            "ask about=uncovered after an endpoint no row shows",
+            ask_uncovered(Some("GET nowhere.example/")),
+        );
+        insta::assert_snapshot!("uncovered", log);
+        assert!(!log.contains("s3cret"), "a query string was echoed");
+        Ok(())
+    }
+
+    #[test]
+    fn uncovered_endpoints_are_paged_by_endpoint() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let pages = PAGE + 7;
+        let entries: Vec<_> = (0..pages)
+            .map(|n| {
+                rmcp::serde_json::json!({
+                    "request": {"method": "GET", "url": format!("https://shop.example/page-{n}"), "headers": []},
+                    "response": {"status": 200, "headers": [], "content": {"text": ""}},
+                })
+            })
+            .collect();
+        let file = dir.path().join("pages.har");
+        std::fs::write(
+            &file,
+            rmcp::serde_json::json!({"log": {"entries": entries}}).to_string(),
+        )?;
+        let path = file.to_str().ok_or("path")?;
+        add_evidence(&store, EvidenceKind::HttpExchange, path).map_err(|r| r.to_string())?;
+        let mut seen = BTreeSet::new();
+        let mut after: Option<String> = None;
+        for _ in 0..3 {
+            let page = ask(&store, About::Uncovered, None, None, after.as_deref())
+                .map_err(|r| r.to_string())?;
+            let rows: Vec<&str> = page
+                .lines()
+                .filter(|l| l.starts_with("uncovered  "))
+                .collect();
+            assert!(rows.len() <= PAGE);
+            for row in rows {
+                assert!(
+                    seen.insert(row.split("  ").nth(1).unwrap_or_default().to_owned()),
+                    "{row}"
+                );
+            }
+            after = page
+                .lines()
+                .find_map(|l| l.strip_prefix("more: ask again with after="))
+                .map(str::to_owned);
+            if after.is_none() {
+                assert!(page.lines().any(|l| l == "end"), "{page}");
+                break;
+            }
+        }
+        assert_eq!(seen.len(), pages);
         Ok(())
     }
 

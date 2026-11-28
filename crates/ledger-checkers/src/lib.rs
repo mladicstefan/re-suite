@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
+use ledger_core::traffic::{Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
@@ -1310,6 +1311,43 @@ pub fn is_about(claim: &ClaimKind, exchange: &HttpExchange) -> bool {
     scope(claim).is_some_and(|(endpoint, scope)| {
         Endpoint::parse(endpoint).is_ok_and(|e| not_about(&e, &scope, exchange).is_none())
     })
+}
+
+/// For each group of captured traffic, whether a claim in `claims` is about at least
+/// one of its captures, decided as [`is_about`] decides it. `read` gives the stored
+/// capture at a position of `captured`, for an endpoint that reads the body.
+///
+/// # Errors
+/// `read` fails.
+pub fn covered<E>(
+    groups: &[Group],
+    captured: &[Indexed],
+    claims: &[&ClaimKind],
+    mut read: impl FnMut(usize) -> Result<HttpExchange, E>,
+) -> Result<Vec<bool>, E> {
+    let claims: Vec<(&ClaimKind, Endpoint<'_>)> = (claims.iter())
+        .filter_map(|claim| Some((*claim, Endpoint::parse(endpoint_of(claim)?).ok()?)))
+        .collect();
+    let mut covered = Vec::with_capacity(groups.len());
+    for group in groups {
+        // A path that no endpoint can write is tried capture by capture.
+        let template = Endpoint::parse(&group.endpoint).ok();
+        let mut found = false;
+        'claims: for (claim, endpoint) in &claims {
+            if template.is_some_and(|t| !endpoint.may_meet(&t)) {
+                continue;
+            }
+            for &at in &group.captures {
+                let exchange = captured[at].for_endpoint(endpoint, || read(at))?;
+                if exchange.is_some_and(|e| is_about(claim, &e)) {
+                    found = true;
+                    break 'claims;
+                }
+            }
+        }
+        covered.push(found);
+    }
+    Ok(covered)
 }
 
 /// The evidence as captures of the claim's endpoint: each must be an HTTP exchange

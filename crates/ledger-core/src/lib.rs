@@ -17,6 +17,7 @@ pub mod session;
 pub use session::Session;
 pub mod source_tree;
 pub use source_tree::SourceTree;
+pub mod traffic;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -1609,6 +1610,9 @@ impl<'a> Endpoint<'a> {
     /// [`Endpoint::matches_path`] and every query condition.
     #[must_use]
     pub fn matches_line(&self, method: &str, url: &str) -> bool {
+        if self.conditions.is_empty() {
+            return self.matches_path(method, url);
+        }
         let query = url.split('#').next().unwrap_or_default();
         let query = query.split_once('?').map_or("", |(_, q)| q);
         let pairs: Vec<(String, String)> = (query.split('&').filter(|p| !p.is_empty()))
@@ -1626,6 +1630,23 @@ impl<'a> Endpoint<'a> {
         };
         let conditions = self.conditions.split('&').filter(|c| !c.is_empty());
         self.matches_path(method, url) && conditions.into_iter().all(met)
+    }
+
+    /// Whether a request that `template` stands for could belong to this endpoint: the
+    /// same method and number of segments, the same host where this endpoint names one,
+    /// and no segment both write out differently. A cheap test before the captures.
+    #[must_use]
+    pub fn may_meet(&self, template: &Self) -> bool {
+        let placeholder = |s: &str| s.starts_with('{') && s.ends_with('}');
+        let (mine, theirs) = (self.path.split('/'), template.path.split('/'));
+        self.method.eq_ignore_ascii_case(template.method)
+            && self
+                .host
+                .is_none_or(|h| template.host.is_some_and(|t| h.eq_ignore_ascii_case(t)))
+            && mine.clone().count() == theirs.clone().count()
+            && mine.zip(theirs).all(|(a, b)| {
+                a == b || (placeholder(a) && !b.is_empty()) || (placeholder(b) && !a.is_empty())
+            })
     }
 
     /// Whether the endpoint's scope names a body field, which only the capture itself shows.

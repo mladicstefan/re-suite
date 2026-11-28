@@ -3,6 +3,7 @@
 //! `cargo run --release -p ledger-bench [-- <new or empty dir on the disk to measure>]`
 //! Prints a Markdown table and exits non-zero if a budget is broken.
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -10,8 +11,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ledger_checkers::covered;
+use ledger_core::traffic::{Indexed, group};
 use ledger_core::{
-    Claim, ClaimId, ClaimKind, Event, FieldLayout, Ledger, MemoryLayout, Status, Verdict, admit,
+    Body, Claim, ClaimId, ClaimKind, Event, FieldLayout, Header, HttpExchange, HttpRequest,
+    HttpResponse, Ledger, MemoryLayout, Status, StatusSet, Verdict, admit,
 };
 use ledger_store::{Store, replay};
 
@@ -285,6 +289,7 @@ fn main() -> Res {
     let ids = core_rows(&mut report)?;
     storage_rows(&mut report, dir, &ids)?;
     interactive_rows(&mut report, dir, &ids[..MEDIUM])?;
+    uncovered_rows()?;
     clean(dir, created)?;
     if report.broken {
         return Err("a budget is broken".into());
@@ -486,6 +491,126 @@ fn interactive_rows(report: &mut Report, dir: &Path, ids: &[ClaimId]) -> Res {
         &writes(&latencies, took),
     );
 
+    Ok(())
+}
+
+/// 10,000 exchanges of a site, its files, its API and its GraphQL operations, as the
+/// index holds them, and each as it is stored. 3,502 groups, 100 of them uncovered.
+fn traffic() -> (Vec<Indexed>, Vec<HttpExchange>) {
+    let exchange = |method: &str, url: String, media: &str, body: Option<String>| HttpExchange {
+        request: HttpRequest {
+            method: method.into(),
+            url,
+            headers: Vec::new(),
+            body: body.map(Body::Text),
+        },
+        response: Some(HttpResponse {
+            status: 200,
+            headers: vec![Header {
+                name: "content-type".into(),
+                value: media.into(),
+            }],
+            body: None,
+        }),
+    };
+    let html = "text/html; charset=utf-8";
+    let stored: Vec<HttpExchange> = (0..4_000)
+        .map(|n| {
+            exchange(
+                "GET",
+                format!("https://site.example/page-{}", n % 400),
+                html,
+                None,
+            )
+        })
+        .chain((0..3_000).map(|n| {
+            let url = format!("https://cdn.example/static/chunk-{n}.js");
+            exchange("GET", url, "application/javascript", None)
+        }))
+        .chain((0..2_000).map(|n| {
+            let url = format!("https://api.example/v1/items/{n}");
+            exchange("GET", url, "application/json", None)
+        }))
+        .chain((0..900).map(|n| {
+            let body = format!(
+                r#"{{"operationName": "Op{}", "variables": {{"n": {n}}}}}"#,
+                n % 9
+            );
+            let url = "https://api.example/graphql".to_owned();
+            exchange("POST", url, "application/json", Some(body))
+        }))
+        .chain((0..100).map(|n| {
+            exchange(
+                "GET",
+                format!("https://site.example/docs/guide-{n}"),
+                html,
+                None,
+            )
+        }))
+        .collect();
+    (stored.iter().map(Indexed::of).collect(), stored)
+}
+
+/// 200 claims that stand: 13 cover all but the docs pages, 10 of them one GraphQL
+/// operation each, and 187 are about endpoints the traffic shows nothing of.
+fn standing() -> Vec<ClaimKind> {
+    let statuses = |endpoint: String| {
+        ClaimKind::StatusSet(StatusSet {
+            endpoint,
+            statuses: [200].into(),
+        })
+    };
+    let covering = [
+        "GET site.example/{page} type=text/html",
+        "GET cdn.example/static/{file}",
+        "GET api.example/v1/items/{id}",
+    ];
+    (covering.into_iter().map(str::to_owned))
+        .chain((0..10).map(|n| format!("POST api.example/graphql body.operationName=Op{n}")))
+        .chain((0..100).map(|n| format!("GET api.example/v2/thing{n}/{{id}}")))
+        .chain((0..87).map(|n| format!("GET site.example/docs/{{page}} type=application/x-{n}")))
+        .map(statuses)
+        .collect()
+}
+
+/// What `ask about=uncovered` computes once it has read the index: the grouping, and
+/// which groups a standing claim covers. Reading a capture for a body condition is a
+/// copy from memory here; the server reads it from its file.
+fn uncovered_rows() -> Res {
+    let (captured, stored) = traffic();
+    let claims = standing();
+    let claims: Vec<&ClaimKind> = claims.iter().collect();
+    let (mut grouping, mut covering) = (Vec::new(), Vec::new());
+    let (mut groups, mut open) = (0, 0);
+    for _ in 0..5 {
+        let start = Instant::now();
+        let grouped = group(&captured);
+        grouping.push(start.elapsed());
+        let start = Instant::now();
+        let read = |at: usize| Ok::<_, Infallible>(stored[at].clone());
+        let covered = covered(&grouped, &captured, &claims, read)?;
+        covering.push(start.elapsed());
+        (groups, open) = (grouped.len(), covered.iter().filter(|c| !**c).count());
+    }
+    assert_eq!((groups, open), (3_502, 100), "the grouping did the work");
+    let total: Vec<Duration> = grouping
+        .iter()
+        .zip(&covering)
+        .map(|(a, b)| *a + *b)
+        .collect();
+    let median = |runs: &[Duration]| {
+        let mut runs = runs.to_vec();
+        runs.sort();
+        runs
+    };
+    let (total, grouping, covering) = (median(&total), median(&grouping), median(&covering));
+    row(
+        "`ask about=uncovered` after the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims",
+        &format!(
+            "{:.1?}, median of 5, range {:.1?} to {:.1?}; grouping {:.1?}, coverage {:.1?}",
+            total[2], total[0], total[4], grouping[2], covering[2]
+        ),
+    );
     Ok(())
 }
 
