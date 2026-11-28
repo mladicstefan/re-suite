@@ -9,7 +9,7 @@ use ledger_core::{EvidenceId, EvidenceKind, Ledger};
 use ledger_store::Store;
 
 use crate::runner::{AST_GREP, FINGERPRINT};
-use crate::tools::{Rejection, recovered, reject, session};
+use crate::tools::{Rejection, coverage, recovered, reject, session};
 
 struct Playbook {
     /// The name agents ask for it by.
@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 4] = [
+static PLAYBOOKS: [Playbook; 5] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -51,6 +51,13 @@ static PLAYBOOKS: [Playbook; 4] = [
         applies: holds_an_unsearched_tree,
         why: "the ledger holds a source tree that no code search has read",
         text: include_str!("../../../playbooks/web/4-api-in-code.md"),
+    },
+    Playbook {
+        id: "map-the-api",
+        title: "5. Map the API from traffic",
+        applies: holds_an_uncovered_endpoint,
+        why: "the ledger holds captured exchanges whose endpoints no claim covers",
+        text: include_str!("../../../playbooks/web/5-map-the-api.md"),
     },
 ];
 
@@ -89,6 +96,11 @@ fn holds_unread(ledger: &Ledger, read: EvidenceKind, by: &str, made: EvidenceKin
         .flat_map(|(_, inputs)| inputs)
         .collect();
     ledger.evidence_of(read).any(|e| !inputs.contains(e))
+}
+
+/// An index that does not read counts too: asking for the uncovered endpoints says why.
+fn holds_an_uncovered_endpoint(store: &Store, ledger: &Ledger) -> bool {
+    coverage(store, ledger).map_or(true, |(_, _, covered)| covered.contains(&false))
 }
 
 /// A session whose record does not read counts too: listing its scripts says why.

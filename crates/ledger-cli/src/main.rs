@@ -1,5 +1,8 @@
-//! Prints every claim in a ledger file with its derived status, or re-checks the
-//! claims it holds against the captures of a new build of the target.
+//! Prints every claim in a ledger file with its derived status, re-checks the claims
+//! it holds against the captures of a new build of the target, or writes what holds
+//! about web traffic as an `OpenAPI` document.
+
+mod openapi;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,7 +13,9 @@ use ledger_checkers::rerun::{Build, Outcome, rerun};
 use ledger_core::{ClaimKind, Ledger};
 
 #[derive(Parser)]
-#[command(about = "Print claims in a ledger file with their status, or rerun them on a new build")]
+#[command(
+    about = "Print claims in a ledger file with their status, rerun them on a new build, or write what holds as OpenAPI"
+)]
 struct Args {
     /// Ledger file (SQLite).
     ledger: PathBuf,
@@ -21,6 +26,9 @@ struct Args {
     /// each file in it one snapshot of that type from the new build.
     #[arg(long)]
     rerun_snapshots: Option<PathBuf>,
+    /// Write the held claims about web traffic to this file as an `OpenAPI` 3.1 document.
+    #[arg(long)]
+    openapi: Option<PathBuf>,
 }
 
 /// Reads the new build's captures. Signing keys come from the ledger's own evidence.
@@ -71,9 +79,22 @@ fn snapshot_files(dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let ledger = ledger_store::replay(&args.ledger)
-        .with_context(|| format!("opening {}", args.ledger.display()))?
-        .ledger;
+    let snapshot = ledger_store::replay(&args.ledger)
+        .with_context(|| format!("opening {}", args.ledger.display()))?;
+    if let Some(out) = &args.openapi {
+        let export = openapi::export(&snapshot.ledger, snapshot.seq);
+        let text = serde_json::to_string_pretty(&export.document)? + "\n";
+        std::fs::write(out, text).with_context(|| format!("writing {}", out.display()))?;
+        println!(
+            "wrote {}: {} operations, {} statements, {} claims left out (the document's description says why)",
+            out.display(),
+            export.operations,
+            export.statements,
+            export.left_out
+        );
+        return Ok(());
+    }
+    let ledger = snapshot.ledger;
     if args.rerun_har.is_none() && args.rerun_snapshots.is_none() {
         for ((id, claim), (_, status)) in ledger.claims().zip(ledger.statuses()) {
             println!("{status:?}\t{id}\t{}", claim.sentence());

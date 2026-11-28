@@ -649,11 +649,16 @@ const LISTED_VALUES: usize = 3;
 /// Operations listed in a row; past this many only their number is.
 const FEW_OPERATIONS: usize = 5;
 
-/// Captured endpoints grouped by method, host and path template, those no claim
-/// covers first and most captures first, one page at a time. A claim covers a group
-/// when it is about one of its captures and is neither refuted nor withdrawn.
-fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<String, Rejection> {
-    let ledger = &snapshot.ledger;
+/// Every indexed capture, grouped by method, host and path template, and whether a
+/// claim covers each group: one that is about a capture of it and is neither refuted
+/// nor withdrawn.
+///
+/// # Errors
+/// The index cannot be read, or a capture a body condition reads cannot.
+pub fn coverage(
+    store: &Store,
+    ledger: &Ledger,
+) -> Result<(usize, Vec<traffic::Group>, Vec<bool>), Rejection> {
     let (mut ids, mut captured) = (Vec::new(), Vec::new());
     let mut cursor: Option<String> = None;
     loop {
@@ -676,6 +681,13 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
     let covered = covered(&groups, &captured, &standing, |at| {
         stored_exchange(store, ledger, &ids[at])
     })?;
+    Ok((captured.len(), groups, covered))
+}
+
+/// Captured endpoints grouped by method, host and path template, those no claim
+/// covers first and most captures first, one page at a time.
+fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<String, Rejection> {
+    let (captures, groups, covered) = coverage(store, &snapshot.ledger)?;
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by_key(|&g| {
         (
@@ -702,7 +714,7 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
         "uncovered: {} of {} endpoints, {open_captures} of {} captures\n",
         open.len(),
         groups.len(),
-        captured.len()
+        captures
     );
     let page: Vec<usize> = order.iter().copied().skip(from).take(PAGE).collect();
     for &g in &page {
@@ -716,7 +728,7 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
         _ => out.push_str("end\n"),
     }
     out.push_str(if open.is_empty() {
-        "next: no captured endpoint is left uncovered"
+        "next: no captured endpoint is left uncovered; export what holds with `ledger-cli <ledger> --openapi <file>`"
     } else {
         "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim with all_captures=true; where one endpoint mixes pages and files or several operations, add `type=...` or `body.name=value` after its path"
     });
@@ -2064,6 +2076,47 @@ mod tests {
         );
         insta::assert_snapshot!("uncovered", log);
         assert!(!log.contains("s3cret"), "a query string was echoed");
+        Ok(())
+    }
+
+    #[test]
+    fn the_map_playbook_applies_until_every_captured_endpoint_is_covered() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let applies = || -> Result<bool, Box<dyn std::error::Error>> {
+            let listed =
+                ask(&store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(listed.contains("map-the-api"))
+        };
+        assert!(!applies()?, "nothing is captured yet");
+        // Pages, files, users and two GraphQL operations, as `ledger-capture web` writes them.
+        let file = dir.path().join("api.session");
+        std::fs::write(&file, include_str!("../tests/fixtures/api.session"))?;
+        let path = file.to_str().ok_or("path")?;
+        add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        assert!(applies()?);
+        let claim = |endpoint: &str, statuses: &[u16]| Claim {
+            kind: ClaimKind::StatusSet(ledger_core::StatusSet {
+                endpoint: endpoint.into(),
+                statuses: statuses.iter().copied().collect(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let filed = |claim| propose_on_all(&store, claim).map_err(|r| r.to_string());
+        let wrong = filed(claim("GET shop.example/{page}", &[200]))?;
+        assert!(wrong.contains("refuted"), "{wrong}");
+        filed(claim("GET shop.example/{file} type=image/png", &[200]))?;
+        filed(claim("GET api.shop.example/v1/users/{id}", &[200, 404]))?;
+        filed(claim(
+            "POST api.shop.example/graphql body.operationName=GetCart",
+            &[200],
+        ))?;
+        assert!(applies()?, "a refuted claim covers nothing");
+        filed(claim("GET shop.example/{page} type=text/html", &[200, 404]))?;
+        assert!(!applies()?);
+        let text = ask(&store, About::Playbooks, None, Some("map-the-api"), None)
+            .map_err(|r| r.to_string())?;
+        assert!(text.contains("ask about=uncovered") && text.contains("--openapi"));
         Ok(())
     }
 

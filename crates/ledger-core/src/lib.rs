@@ -1649,6 +1649,25 @@ impl<'a> Endpoint<'a> {
             })
     }
 
+    /// The media type the scope names, as written.
+    #[must_use]
+    pub fn media(&self) -> Option<&'a str> {
+        self.scope
+            .split(' ')
+            .find_map(|part| part.strip_prefix("type="))
+    }
+
+    /// The body fields the scope names, each a top-level field and the string it holds, decoded.
+    #[must_use]
+    pub fn body_fields(&self) -> Vec<(String, String)> {
+        let parts = self.scope.split(' ').filter_map(Scope::read);
+        let fields = parts.filter_map(|part| match part {
+            Scope::Body(name, value) => Some((name, value)),
+            Scope::MediaType(_) => None,
+        });
+        fields.collect()
+    }
+
     /// Whether the endpoint's scope names a body field, which only the capture itself shows.
     #[must_use]
     pub fn reads_body(&self) -> bool {
@@ -2781,6 +2800,9 @@ mod tests {
         let both = Endpoint::parse("GET /x?a type=text/html body.op=Q")?;
         assert_eq!(both.parts(), ("GET", None, "/x", "a"));
         assert_eq!(both.scope(), "type=text/html body.op=Q");
+        assert_eq!(both.media(), Some("text/html"));
+        let spaced = Endpoint::parse("POST /rpc body.method=get%20all")?;
+        assert_eq!(spaced.body_fields(), [("method".into(), "get all".into())]);
         for bad in [
             "GET /x type=html",
             "GET /x type=text/html type=image/png",

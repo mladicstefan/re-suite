@@ -19,7 +19,7 @@ target; all checks replay captures.
   An adapter reads inputs of one kind, or one session with the evidence it names written beside it (`fingerprint`).
   A tool may leave files under `out`; each kept file becomes `artifact` evidence and one record names them (`wakaru`).
   A `source_tree`'s modules are laid out for agents to read under `<ledger>.sources/<tree id>/`.
-- `crates/ledger-cli`: prints claims with status from a ledger file. `ledger-capture` takes what only a person may capture: `memory` of a running process, a `web` session in Chromium. Its second binary, `ledger-capture`, is how a person takes a live capture.
+- `crates/ledger-cli`: prints claims with status from a ledger file, and writes what holds as OpenAPI (`--openapi`). `ledger-capture` takes what only a person may capture: `memory` of a running process, a `web` session in Chromium. Its second binary, `ledger-capture`, is how a person takes a live capture.
 - `playbooks/`: what an agent does in each situation, one file each. `ask about=playbooks` serves the ones that apply, from the table in `crates/ledger-mcp/src/playbooks.rs`.
 - `crates/ledger-bench`: `cargo run --release -p ledger-bench` checks the ROADMAP.md budgets.
 - `tools/`: what of ours the outside tools run: `ast-grep/calls.yml` (the code-search

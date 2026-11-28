@@ -77,6 +77,14 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - A change to the endpoint grammar keeps every endpoint that parsed before
   reading as it did (`endpoints_written_before_scopes_read_as_they_did`).
 
+## An export states only what holds
+- `ledger-cli --openapi` writes held claims only, and every statement carries
+  `x-ledger`: the claim's id, the captures it held on and its sentence.
+- A claim that OpenAPI cannot scope as the claim is scoped is left out and counted
+  by reason in the description. Never widen or narrow a statement to fit it in.
+- The same ledger gives the same bytes. A test runs the validator the flake pins
+  (`LEDGER_TEST_OPENAPI`) on the export.
+
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and
   the CLI never do; a checker reads what a tool printed from stored evidence. The

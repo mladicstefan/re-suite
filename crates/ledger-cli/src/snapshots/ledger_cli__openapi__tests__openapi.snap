@@ -1,0 +1,231 @@
+---
+source: crates/ledger-cli/src/openapi.rs
+expression: text
+---
+{
+  "info": {
+    "description": "What held when this ledger replayed its claims on saved captures, as of event 42. Held is not proof: each statement held on the captures its `x-ledger` counts, and a request no capture shows can differ. A schema claim that names no media type is shown under application/json, because its check reads the body as JSON. A claim names a host and not the scheme, so each server's scheme is a variable. Of the 18 claims about web traffic, 10 are left out: 1 because it is refuted; 1 because it is withdrawn; 1 because it is on hold, waiting on a premise; 1 because no check decided it, so it is only the agent's reading; 1 because its endpoint has query conditions, and OpenAPI cannot make a statement depend on the query string; 1 because its endpoint names a media type, and OpenAPI keys only a response body by media type; 1 because its endpoint names a body field, and OpenAPI can make only a request body depend on one; 1 because a request signature is nothing OpenAPI states; 1 because OpenAPI 3.1 has no operation for its method; 1 because an endpoint on another host has the same path and method, and OpenAPI keeps one operation for both.",
+    "title": "API mapped from captured traffic",
+    "version": "ledger event 42"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/graphql": {
+      "post": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-client",
+            "required": true,
+            "schema": {
+              "allOf": [
+                {
+                  "const": "web"
+                }
+              ],
+              "x-ledger": {
+                "claim": "36a56e90b8626247004ea80f7c6725f38859946a92b9d6141298ff6bfd65514b",
+                "held": "held on 3 captures",
+                "says": "`POST api.shop.example/graphql` requests carry header `x-client` with a value matching JSON Schema 9e1cc21c."
+              }
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  {
+                    "allOf": [
+                      {
+                        "required": [
+                          "operationName"
+                        ]
+                      }
+                    ],
+                    "x-ledger": {
+                      "claim": "2c5216602a86b089c99f054f7eb5361c8b8e2012d42506ab6a71dcae7695b988",
+                      "held": "held on 3 captures",
+                      "says": "`POST api.shop.example/graphql` request bodies match JSON Schema 335a4f97: 0 properties, 1 required."
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "operationName": {
+                          "const": "GetCart"
+                        }
+                      },
+                      "required": [
+                        "operationName"
+                      ],
+                      "type": "object"
+                    },
+                    "then": {
+                      "required": [
+                        "variables"
+                      ]
+                    },
+                    "x-ledger": {
+                      "claim": "da43b21aad77a4a4cd70a3af489530f798893a992019656476db433fe99cdc57",
+                      "held": "held on 2 captures",
+                      "says": "`POST api.shop.example/graphql body.operationName=GetCart` request bodies match JSON Schema a8faf4be: 0 properties, 1 required."
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "servers": [
+          {
+            "url": "{scheme}://api.shop.example",
+            "variables": {
+              "scheme": {
+                "default": "https",
+                "enum": [
+                  "https",
+                  "http"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "/repos/{owner}/{owner_2}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "200 response"
+          },
+          "x-ledger": [
+            {
+              "claim": "200f80b779edf9b157dffa37a71eb05326f0abb8a0ae426d424fa50eeefdc605",
+              "held": "held on 1 capture",
+              "says": "`GET /repos/{owner}/{owner}` only answers with 200."
+            }
+          ]
+        }
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "owner",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "owner_2",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "/v1/users/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "allOf": [
+                        {
+                          "required": [
+                            "id"
+                          ]
+                        }
+                      ],
+                      "x-ledger": {
+                        "claim": "1357f9b3c869f38be0102f3a974ea461d72a5fef72c8b6261fc736d6030a8f66",
+                        "held": "held on 2 captures",
+                        "says": "200 responses to `GET api.shop.example/v1/users/{id}` match JSON Schema 82813812: 0 properties, 1 required."
+                      }
+                    },
+                    {
+                      "allOf": [
+                        {
+                          "properties": {
+                            "name": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      ],
+                      "x-ledger": {
+                        "claim": "791670931360494b586926e2fbd9ed821e934b15757b41eb83715eb33f588101",
+                        "held": "held on 2 captures",
+                        "says": "200 responses to `GET api.shop.example/v1/users/{user} type=application/json` match JSON Schema 16b8932d: 1 properties, 0 required."
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "200 response",
+            "headers": {
+              "x-frame-options": {
+                "required": true,
+                "schema": {
+                  "allOf": [
+                    {
+                      "const": "DENY"
+                    }
+                  ],
+                  "x-ledger": {
+                    "claim": "1a370754da62484585f3a78669ef62daaf2c2081067092a839b383d18efc6d37",
+                    "held": "held on 2 captures",
+                    "says": "200 responses to `GET api.shop.example/v1/users/{id}` carry header `X-Frame-Options` with a value matching JSON Schema bef5cb5c."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "404 response"
+          },
+          "x-ledger": [
+            {
+              "claim": "4238b8d45af55bd83f9c50aa613c751189787e2461ff0d5439011aae159fe0a9",
+              "held": "held on 3 captures",
+              "says": "`GET api.shop.example/v1/users/{id}` only answers with 200, 404."
+            }
+          ]
+        },
+        "servers": [
+          {
+            "url": "{scheme}://api.shop.example",
+            "variables": {
+              "scheme": {
+                "default": "https",
+                "enum": [
+                  "https",
+                  "http"
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ]
+    }
+  }
+}

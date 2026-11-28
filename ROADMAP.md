@@ -192,6 +192,7 @@ once, on a ledger of 100,000 claims.
 | Status of 1,000,000 claims, one pass in dependency order | 16.1 ms |
 | One page of a claim list (200 rows) at 100,000 claims, last page | 4.7 ms |
 | Status by plain recursion over 35 chained diamond dependencies | 24 million calls, 1.6 s, and about 11 times more for every 5 further levels; the core settles the same claim in 11 microseconds |
+| `ask about=uncovered` once the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims (28 November) | 19 ms: grouping 6 ms, coverage 13 ms |
 
 What the baseline shows:
 
@@ -513,10 +514,31 @@ The playbooks:
       the rules are JavaScript's. Out of scope here: a pattern the agent
       supplies (agents search the laid-out files with their own tools), and
       secrets the code holds, such as API keys
-- [ ] **5. Map the API from traffic.** `ask` lists endpoints no claim
+- [x] **5. Map the API from traffic.** `ask` lists endpoints no claim
       covers; an endpoint can be scoped by content type and by a body
       field; held claims export as OpenAPI, each statement marked with
-      what it held on
+      what it held on.
+      Built: an endpoint's scope after a space, `type=text/html` for the
+      response's media type and `body.name=value` for a top-level string
+      field of a JSON request body; every endpoint written before reads as it
+      did. `is_about` decides it for checks, `all_captures`, the evidence list
+      and rerun. `ask about=uncovered` groups the indexed exchanges by method,
+      host and a path template whose identifier segments are placeholders,
+      with statuses, media types and GraphQL or JSON-RPC operations, uncovered
+      first; the index (schema version 4) holds the media type and the
+      operation. `ledger-cli --openapi` writes held claims as OpenAPI 3.1,
+      each statement with `x-ledger`, and a test runs openapi-spec-validator
+      on it. On 10,000 exchanges and 200 claims the grouping and coverage take
+      19 ms; through the server the question takes 66 ms, against 42 ms for
+      `ask about=all`. Tested on hand-written sessions only.
+      Open: a group is covered once one claim is about one of its captures,
+      so one claim on one GraphQL operation covers the whole address. OpenAPI
+      cannot state statuses or headers per media type, or anything but a
+      request body per body field, so those held claims, the pages-and-files
+      case among them, are left out and counted. A status set's "only these"
+      is in its extension, since OpenAPI responses are not a closed list. A
+      body condition does not read a base64 body. Placeholders are named by
+      position, `{id}` and `{id2}`
 - [ ] **6. Trace a request to its code.** From the session's record of
       what started a request to the function in recovered source; a
       claim that an endpoint's requests start there; signing keys as
@@ -675,6 +697,8 @@ honestly.
 | RzIL and P-code agree on the effects of every AArch64 instruction both lift, and differ on 0.06% to 0.49% of x86-64 ones once the auxiliary carry flag is set aside (`docs/trials/rzil-coverage.md`). That compares which registers and memory are written, not the values. How often do the values differ? | Phase 5, concrete execution |
 | What evidence is enough for "held on N runs", and how should it be worded so it is not read as "proved"? | Proof gate, design brief |
 | **Answered for content types:** an endpoint takes a scope after a space, so `GET /{page} type=text/html` means pages and not files, and `POST /graphql body.operationName=GetCart` is one GraphQL operation (playbook 5). Still open: no claim kind speaks about a page load as a whole (which hosts it contacts) or reads HTML. Should those become claims? | Phase 2, formats |
+| `ask about=uncovered` calls a group covered once one claim is about one of its captures, so one claim on one GraphQL operation covers the whole address. Should coverage count captures, or split a group by operation? | A trial of playbook 5 on a real site |
+| OpenAPI 3.1 has no place for statuses or headers that depend on the response's media type, so held claims on `GET /{page} type=text/html` are left out of the export. Is a second document per media type, or OpenAPI 3.2, worth it? | A trial of playbook 5 on a real site |
 | With a wider analysis Rizin still leaves 11.5% of one Windows program's code ranges in no function, and now reads some padding and data as functions (`docs/trials/rzil-coverage.md`). Should function starts come from the exception table instead? And should "held on N" need two tools to agree? | Before the second binary claim kind |
 | Without symbols a function's name is its address. What ties a binary claim to the same function in the next build? | The first real pair of target versions |
 | How far does VerifiedIDA's standard overlap, and should we build on it or interoperate? | Before the open format in Phase 6 |

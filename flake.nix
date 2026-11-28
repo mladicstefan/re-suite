@@ -116,6 +116,8 @@
           # No adapter yet; ledger-os's tests start each one confined and ask its version.
           LEDGER_TOOL_WEBCRACK = "${jsTools}/bin/webcrack";
           LEDGER_TOOL_RETIRE = "${jsTools}/bin/retire";
+          # ledger-cli's test runs it on the OpenAPI document it exports; nothing else starts it.
+          LEDGER_TEST_OPENAPI = "${pkgs.python3Packages.openapi-spec-validator}/bin/openapi-spec-validator";
           # The tests' stand-in for a tool: a shell from the store, the only place a confined tool sees.
           # Its loadable builtins (lib/bash: mkdir, ln) let a stand-in leave files and links.
           LEDGER_TEST_SH = "${pkgs.bash}/bin/sh";
