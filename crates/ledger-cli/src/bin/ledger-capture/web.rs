@@ -998,7 +998,8 @@ struct Parsed {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ledger_core::EvidenceId;
+    use ledger_checkers::check_claim;
+    use ledger_core::{ClaimId, ClaimKind, EvidenceId, EvidenceKind, MessageSchema, Verdict};
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1237,6 +1238,43 @@ socket.onopen = () => {{
             ]
         );
         assert_eq!(socket.dropped, 0);
+
+        // Claims about its messages check on the socket as the ledger stores it.
+        let evidence = [(EvidenceId::of(stored), EvidenceKind::Socket, &stored[..])];
+        let check = |endpoint: String, direction, schema| {
+            let claim = ClaimKind::MessageSchema(MessageSchema {
+                endpoint,
+                direction,
+                schema,
+            });
+            check_claim(
+                &ClaimId::of(b"c"),
+                &claim,
+                &evidence,
+                Duration::from_secs(5),
+            )
+        };
+        let subscribe = format!("WS {chat}/socket body.type=subscribe");
+        let channel = serde_json::json!({"required": ["channel"]});
+        let held = check(subscribe, Direction::Sent, channel)?;
+        assert_eq!(
+            held,
+            Verdict::Held {
+                runs: std::num::NonZeroU64::MIN
+            }
+        );
+        let named = serde_json::json!({"properties": {"price": {"type": "string"}}});
+        let wrong = check(format!("WS {chat}/socket"), Direction::Received, named)?;
+        let Verdict::Refuted { counterexample } = wrong else {
+            anyhow::bail!("a wrong claim was not refuted: {wrong:?}");
+        };
+        assert_eq!(
+            (
+                counterexample.evidence,
+                counterexample.detail.split(',').next()
+            ),
+            (EvidenceId::of(stored), Some("message 4 of 6 on the socket"))
+        );
         Ok(())
     }
 

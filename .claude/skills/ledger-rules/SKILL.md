@@ -76,6 +76,13 @@ Every new `ClaimKind` variant needs all four, in the same change:
   the index holds, the capture itself is read. Never decide it a second way.
 - A change to the endpoint grammar keeps every endpoint that parsed before
   reading as it did (`endpoints_written_before_scopes_read_as_they_did`).
+- A message claim (`message_schema`) is about sockets, not exchanges:
+  `ledger_checkers::socket_is_about` decides which. The socket's address is the
+  endpoint's request line with the method `WS`; a message counts when it is text, in
+  the claim's direction, and has every `body.name=value` field at its top level. The
+  checker keeps exactly those messages, `all_captures` reads every socket the ledger
+  holds through it, and a binary message is never read. A refutation names the socket
+  and the message's place on it and what failed, never the payload.
 
 ## An export states only what holds
 - `ledger-cli --openapi` writes held claims only, and every statement carries

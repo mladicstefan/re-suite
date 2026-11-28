@@ -96,6 +96,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::ResponseSchema(c) => &c.endpoint,
         ClaimKind::ResponseHeader(c) => &c.endpoint,
         ClaimKind::StatusSet(c) => &c.endpoint,
+        ClaimKind::MessageSchema(c) => &c.endpoint,
     }
 }
 

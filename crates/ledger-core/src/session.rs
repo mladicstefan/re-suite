@@ -6,7 +6,7 @@
 //! or the script's source written out. [`Session::from_capture`] reads that file into
 //! the record and the evidence the record names by id.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use schemars::JsonSchema;
@@ -211,7 +211,84 @@ impl TryFrom<SocketParts> for Socket {
     }
 }
 
+/// One way of a socket at a glance: how many messages are text and how many binary,
+/// and for the text ones that are a JSON object, the values each top-level string
+/// field takes, while they are few and shaped like names.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Tally {
+    pub text: usize,
+    pub binary: usize,
+    /// Text messages that are not a JSON object.
+    pub other: usize,
+    /// By field, the count of each value it takes; `None` once it takes more than
+    /// [`Tally::FEW`] values or one not shaped like a name, which may be an id or a token.
+    pub fields: BTreeMap<String, Option<BTreeMap<String, usize>>>,
+}
+
+impl Tally {
+    /// The most values a field takes and still has them listed.
+    pub const FEW: usize = 8;
+    /// The most fields kept; a message can have any number.
+    pub const MAX_FIELDS: usize = 32;
+    /// The longest value shown.
+    const LONGEST: usize = 32;
+    /// Values this long or longer are not shown if they hold a digit.
+    const ID_LIKE: usize = 8;
+
+    /// Whether a value is shown: a short name such as `subscribe` or `chat.message`,
+    /// not something with digits in it long enough to be an id or a token.
+    fn shown(value: &str) -> bool {
+        let named = value.starts_with(|c: char| c.is_ascii_alphabetic())
+            && value.len() <= Self::LONGEST
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:/-".contains(&b));
+        named && (value.len() < Self::ID_LIKE || !value.bytes().any(|b| b.is_ascii_digit()))
+    }
+
+    fn add(&mut self, payload: &Body) {
+        let Body::Text(text) = payload else {
+            self.binary += 1;
+            return;
+        };
+        self.text += 1;
+        let Ok(fields) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text)
+        else {
+            self.other += 1;
+            return;
+        };
+        for (name, value) in fields {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if !self.fields.contains_key(&name) && self.fields.len() >= Self::MAX_FIELDS {
+                continue;
+            }
+            let values = self
+                .fields
+                .entry(name)
+                .or_insert_with(|| Some(BTreeMap::new()));
+            if let Some(counts) = values {
+                *counts.entry(value.to_owned()).or_default() += 1;
+                if counts.len() > Self::FEW || !Self::shown(value) {
+                    *values = None;
+                }
+            }
+        }
+    }
+}
+
 impl Socket {
+    /// The messages one way, at a glance.
+    #[must_use]
+    pub fn tally(&self, direction: Direction) -> Tally {
+        let mut tally = Tally::default();
+        for message in self.messages.iter().filter(|m| m.direction == direction) {
+            tally.add(&message.payload);
+        }
+        tally
+    }
+
     /// The largest socket read, as stored.
     pub const MAX: usize = 16 << 20;
     /// The most messages one socket keeps.
@@ -633,6 +710,59 @@ mod tests {
         assert!(session.sockets().is_empty());
         let again = serde_json::to_string(&session).map_err(|e| e.to_string())?;
         assert_eq!(again, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_tally_lists_the_values_of_fields_that_take_few() -> Result<(), String> {
+        let message = |direction, payload: Body| Message {
+            at: 0,
+            direction,
+            payload,
+        };
+        let text = |t: &str| message(Direction::Sent, Body::Text(t.into()));
+        let mut messages = vec![
+            text(r#"{"type": "subscribe", "channel": "prices", "token": "k3y9x8w7v6", "n": 1}"#),
+            text(r#"{"type": "ping", "channel": "prices", "token": "k3y9x8w7v6"}"#),
+            text(r#"{"type": "ping"}"#),
+            text("not json"),
+            text("[1, 2]"),
+            message(Direction::Sent, Body::Base64("AQID".into())),
+            message(
+                Direction::Received,
+                Body::Text(r#"{"type": "pong"}"#.into()),
+            ),
+        ];
+        messages.extend((0..=Tally::FEW).map(|n| text(&format!(r#"{{"id": "a{n}"}}"#))));
+        let socket = Socket {
+            address: Address::new("wss://shop.example/socket")?,
+            page: Address::new("https://shop.example/")?,
+            at: 0,
+            messages,
+            dropped: 0,
+        };
+        let counts = |pairs: &[(&str, usize)]| {
+            Some(pairs.iter().map(|(v, n)| ((*v).to_owned(), *n)).collect())
+        };
+        let sent = socket.tally(Direction::Sent);
+        assert_eq!(
+            (sent.text, sent.binary, sent.other),
+            (5 + Tally::FEW + 1, 1, 2)
+        );
+        let fields: BTreeMap<&str, Option<BTreeMap<String, usize>>> = (sent.fields.iter())
+            .map(|(name, values)| (name.as_str(), values.clone()))
+            .collect();
+        assert_eq!(
+            fields,
+            BTreeMap::from([
+                ("channel", counts(&[("prices", 2)])),
+                ("id", None),
+                ("token", None),
+                ("type", counts(&[("ping", 2), ("subscribe", 1)])),
+            ])
+        );
+        let received = socket.tally(Direction::Received);
+        assert_eq!(received.fields.get("type"), Some(&counts(&[("pong", 1)])));
         Ok(())
     }
 

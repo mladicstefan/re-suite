@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: sent.sentence()
+---
+Text messages sent on `WS chat.example/socket body.type=subscribe` match JSON Schema 3d9fcb5b: 2 properties, 2 required.

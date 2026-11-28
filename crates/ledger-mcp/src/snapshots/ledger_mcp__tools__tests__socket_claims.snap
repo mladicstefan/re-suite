@@ -1,0 +1,55 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+ask about=evidence subject=<session>
+seq 6
+session 4ff5d947ddf7: scripts 1, sockets 2
+socket 61af96b6c4f7  wss://chat.example/presence  2 messages
+script c0a15c523724  69 bytes  https://chat.example/app.js  no tree yet
+socket ca7d9d497f8f  wss://chat.example/live  12 messages
+end
+
+ask about=evidence subject=<socket>
+seq 6
+socket ca7d9d497f8f  wss://chat.example/live  page https://chat.example/
+as an endpoint: `WS chat.example/live`
+opened 120 ms into the session; 12 messages, 0 more dropped past a limit
+sent: 4 text, 0 binary
+  channel: prices 1, trades 1
+  token: many values, or ones that may be ids or tokens; not listed
+  type: auth 1, ping 1, subscribe 2
+received: 7 text, 1 binary
+  channel: prices 1, trades 1
+  price: many values, or ones that may be ids or tokens; not listed
+  symbol: ABC 3, XYZ 1
+  type: ack 2, pong 1, price 3, trade 1
+next: propose a message_schema claim on the endpoint, with `body.<field>=<value>` after it for one kind of message, and all_captures=true. Binary messages are not read.
+
+propose all_captures=true: sent subscriptions name a channel
+seq 8
+held         12b2cdbb8687  Text messages sent on `WS chat.example/live body.type=subscribe` match JSON Schema db31de57: 1 properties, 1 required.
+
+propose all_captures=true: received prices are numbers
+seq 10
+refuted      1f951b2092f4  Text messages received on `WS chat.example/live body.type=price` match JSON Schema 55fda8b8: 1 properties, 1 required.
+refuted by ca7d9d497f8f: message 12 of 12 on the socket, at 1100 ms: fails `type` at /price (schema /properties/price/type)
+
+propose all_captures=true: a received trade
+seq 12
+held         371f6c4b4c56  Text messages received on `WS chat.example/live body.type=trade` match JSON Schema 8f610afb: 0 properties, 3 required.
+
+propose all_captures=true: every received message has a type
+seq 14
+refuted      51a592ec93a9  Text messages received on `WS chat.example/{socket}` match JSON Schema 0d788fb1: 0 properties, 1 required.
+refuted by 61af96b6c4f7: message 2 of 2 on the socket, at 6 ms: fails `required` at the top level (schema /required)
+
+propose all_captures=true: a socket nobody opened
+seq 15
+unchecked    0c5f7c75fa49  Text messages sent on `WS chat.example/nowhere` match JSON Schema 0d788fb1: 0 properties, 1 required.
+no capture in this ledger is about this claim
+
+explain the first
+seq 15
+held         12b2cdbb8687  Text messages sent on `WS chat.example/live body.type=subscribe` match JSON Schema db31de57: 1 properties, 1 required.
+held on 2 runs (replayed, not proved)

@@ -12,16 +12,16 @@ use std::time::Duration;
 
 use ledger_checkers::{
     CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
-    har_exchanges, is_about,
+    har_exchanges, is_about, socket_is_about,
 };
 use ledger_core::code_facts::{named_in, uncaptured};
-use ledger_core::session::{Script, SourceMap};
+use ledger_core::session::{Direction, Script, Socket, SourceMap};
 use ledger_core::source_tree::Split;
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
     BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CodeFacts, CoreError, Endpoint,
     Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, Ledger, Session, SourceTree,
-    Status, TechnologyFacts, Verdict, admit,
+    Status, TechnologyFacts, Verdict, admit, url_host_and_path,
 };
 use ledger_store::{Snapshot, Store, StoreError};
 use schemars::JsonSchema;
@@ -465,14 +465,27 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 }
 
 /// [`propose`] on every capture in the ledger that the claim is about: its endpoint
-/// with its scope, and the responses it covers. The agent does not have to pick them
-/// out, and a capture of another status cannot get in by mistake. For claims about snapshots,
+/// with its scope, and the responses it covers, or for a message claim the sockets at
+/// its address with a message it keeps. The agent does not have to pick them out, and a
+/// capture of another status cannot get in by mistake. For claims about snapshots,
 /// which are not indexed by what they show, it files the claim unchecked.
 ///
 /// # Errors
 /// As [`propose`].
 pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> {
     let mut about = Vec::new();
+    if let ClaimKind::MessageSchema(_) = &claim.kind {
+        // Sockets are few and not indexed: each is read.
+        let sockets: Vec<EvidenceId> = (store.snapshot().ledger)
+            .evidence_of(EvidenceKind::Socket)
+            .cloned()
+            .collect();
+        for id in sockets {
+            if socket_is_about(&claim.kind, &stored_socket(store, &id)?) {
+                about.push(id.to_string());
+            }
+        }
+    }
     // A claim about snapshots or binaries has no endpoint, and no capture is about it.
     if let Some(endpoint) = endpoint_of(&claim.kind).and_then(|e| Endpoint::parse(e).ok()) {
         let snapshot = store.snapshot();
@@ -544,7 +557,7 @@ pub enum About {
     Affected,
     /// Which captures belong to an endpoint: needs `subject`, written as an
     /// endpoint such as `GET api.example.com/users/{id}`. With a session's id as
-    /// `subject`, the scripts it holds.
+    /// `subject`, its scripts and sockets; with a socket's id, its messages summed up.
     Evidence,
     /// Which playbooks apply to what this ledger holds; with `subject`, the text of
     /// the playbook of that id.
@@ -644,6 +657,8 @@ pub fn ask(
 /// The longest endpoint shown in a row of `ask about=uncovered`. A captured path is
 /// untrusted and can be long; what is shown is also what `after` takes back.
 const SHOWN_ENDPOINT: usize = 200;
+/// The longest field name shown in a socket's summary.
+const SHOWN_FIELD: usize = 40;
 /// Statuses and media types listed in a row before the rest are counted.
 const LISTED_VALUES: usize = 3;
 /// Operations listed in a row; past this many only their number is.
@@ -1263,9 +1278,9 @@ fn shown(address: &str) -> &str {
         .map_or(address, |(at, _)| &address[..at])
 }
 
-/// One page of the scripts the session `id` holds, one row per source in id order:
-/// its size, the address it was parsed from, its source map, and the tree recovered
-/// from it.
+/// One page of what the session `id` holds, one row per piece of evidence in id order:
+/// for a script, its size, the address it was parsed from, its source map, and the tree
+/// recovered from it; for a socket, its address and how many messages it kept.
 fn scripts_of(
     store: &Store,
     snapshot: &Snapshot,
@@ -1274,30 +1289,52 @@ fn scripts_of(
 ) -> Result<String, Rejection> {
     let ledger = &snapshot.ledger;
     let session_id = only(ledger.evidence_starting(id), id, unknown_evidence)?;
-    if ledger.evidence_kind(session_id) != Some(EvidenceKind::Session) {
-        return Err(reject(
-            "evidence_not_a_session",
-            id,
-            "about=evidence with an id lists a session's scripts, and this is not a session.",
-            "Give a session's id, or an endpoint such as `GET api.example.com/users/{id}`.",
-        ));
+    match ledger.evidence_kind(session_id) {
+        Some(EvidenceKind::Session) => {}
+        Some(EvidenceKind::Socket) => return socket_summary(store, snapshot, session_id),
+        _ => {
+            return Err(reject(
+                "evidence_not_a_session",
+                id,
+                "about=evidence with an id lists a session's scripts and sockets, or sums up a socket, and this is neither.",
+                "Give a session's or a socket's id, or an endpoint such as `GET api.example.com/users/{id}`.",
+            ));
+        }
     }
     let record = session(store, session_id)?;
-    let mut sources: BTreeMap<&EvidenceId, Vec<&Script>> = BTreeMap::new();
+    // `None` stands for a socket.
+    let mut held: BTreeMap<&EvidenceId, Option<Vec<&Script>>> = BTreeMap::new();
     for script in record.scripts() {
-        sources.entry(&script.source).or_default().push(script);
+        let row = held
+            .entry(&script.source)
+            .or_insert_with(|| Some(Vec::new()));
+        row.get_or_insert_default().push(script);
     }
+    held.extend(record.sockets().iter().map(|socket| (socket, None)));
     let cursor = (after.map(|text| only(ledger.evidence_starting(text), text, unknown_evidence)))
         .transpose()?;
     let trees = recovered(ledger);
     let mut out = format!(
-        "scripts of session {}: {}\n",
+        "session {}: scripts {}, sockets {}\n",
         short(session_id.as_str()),
-        sources.len()
+        held.len() - record.sockets().len(),
+        record.sockets().len()
     );
-    let mut rows = (sources.iter()).filter(|(source, _)| cursor.is_none_or(|c| *source > &c));
+    let mut rows = (held.iter()).filter(|(source, _)| cursor.is_none_or(|c| *source > &c));
     let mut last = None;
     for (source, scripts) in rows.by_ref().take(PAGE) {
+        last = Some(source);
+        let Some(scripts) = scripts else {
+            let socket = stored_socket(store, source)?;
+            let _ = writeln!(
+                out,
+                "socket {}  {}  {} messages",
+                short(source.as_str()),
+                shown(socket.address.as_str()),
+                socket.messages.len()
+            );
+            continue;
+        };
         let size = store
             .evidence(source)?
             .map_or_else(|| "missing".into(), |s| format!("{} bytes", s.len()));
@@ -1323,7 +1360,6 @@ fn scripts_of(
             "script {}  {size}  {address}{more}  {tree}{map}",
             short(source.as_str())
         );
-        last = Some(source);
     }
     match (last, rows.next()) {
         (Some(last), Some(_)) => {
@@ -1332,6 +1368,63 @@ fn scripts_of(
         (None, _) => out.push_str("nothing"),
         _ => out.push_str("end"),
     }
+    Ok(stamp(snapshot, &out))
+}
+
+/// The stored socket `id`.
+fn stored_socket(store: &Store, id: &EvidenceId) -> Result<Socket, Rejection> {
+    let bytes = store
+        .evidence(id)?
+        .ok_or_else(|| unknown_evidence(id.as_str()))?;
+    Socket::read(&bytes).map_err(|why| {
+        let next = "Import the capture file again with add_evidence kind=session.";
+        reject("evidence_malformed", id, format!("{why}."), next)
+    })
+}
+
+/// A socket summed up: where it was, how many messages went each way and of which
+/// kind, and the values of the top-level string fields that take few.
+fn socket_summary(
+    store: &Store,
+    snapshot: &Snapshot,
+    id: &EvidenceId,
+) -> Result<String, Rejection> {
+    let socket = stored_socket(store, id)?;
+    let (host, path) = url_host_and_path(socket.address.as_str());
+    let mut out = format!(
+        "socket {}  {}  page {}\nas an endpoint: `WS {host}{}`\nopened {} ms into the session; {} messages, {} more dropped past a limit\n",
+        short(id.as_str()),
+        shown(socket.address.as_str()),
+        shown(socket.page.as_str()),
+        cut(path, SENTENCE),
+        socket.at,
+        socket.messages.len(),
+        socket.dropped,
+    );
+    for (direction, word) in [(Direction::Sent, "sent"), (Direction::Received, "received")] {
+        let tally = socket.tally(direction);
+        let _ = write!(out, "{word}: {} text, {} binary", tally.text, tally.binary);
+        if tally.other > 0 {
+            let _ = write!(out, ", {} of the text not a JSON object", tally.other);
+        }
+        out.push('\n');
+        for (field, values) in &tally.fields {
+            let values = values.as_ref().map_or_else(
+                || String::from("many values, or ones that may be ids or tokens; not listed"),
+                |values| {
+                    let listed: Vec<String> = values
+                        .iter()
+                        .map(|(value, n)| format!("{value} {n}"))
+                        .collect();
+                    listed.join(", ")
+                },
+            );
+            let _ = writeln!(out, "  {}: {values}", cut(field, SHOWN_FIELD));
+        }
+    }
+    out.push_str(
+        "next: propose a message_schema claim on the endpoint, with `body.<field>=<value>` after it for one kind of message, and all_captures=true. Binary messages are not read.",
+    );
     Ok(stamp(snapshot, &out))
 }
 
@@ -2316,6 +2409,106 @@ mod tests {
         );
         insta::assert_snapshot!("session_import", log);
         assert!(!log.contains("s3cret"), "a query string was echoed");
+        Ok(())
+    }
+
+    #[test]
+    fn a_socket_is_summed_up_and_message_claims_check_on_every_socket_they_are_about() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let file = dir.path().join("chat.session");
+        std::fs::write(&file, include_str!("../tests/fixtures/chat.session"))?;
+        let added = add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+            .map_err(|r| r.to_string())?;
+        let session = named(&store, &added)?;
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+            text
+        };
+        let listed = say(
+            "ask about=evidence subject=<session>",
+            ask(&store, About::Evidence, None, Some(session.as_str()), None),
+        );
+        let live = (listed.lines())
+            .find(|line| line.contains("/live"))
+            .and_then(|line| line.split(' ').nth(1))
+            .ok_or("no socket row")?
+            .to_owned();
+        say(
+            "ask about=evidence subject=<socket>",
+            ask(&store, About::Evidence, None, Some(&live), None),
+        );
+        let claim = |endpoint: &str,
+                     direction: &str,
+                     schema|
+         -> Result<Claim, rmcp::serde_json::Error> {
+            rmcp::serde_json::from_value(rmcp::serde_json::json!({
+                "kind": "message_schema", "endpoint": endpoint, "direction": direction, "schema": schema,
+            }))
+        };
+        let live_at = "WS chat.example/live";
+        let proposals = [
+            (
+                "sent subscriptions name a channel",
+                claim(
+                    &format!("{live_at} body.type=subscribe"),
+                    "sent",
+                    rmcp::serde_json::json!({"required": ["channel"], "properties": {"channel": {"type": "string"}}}),
+                )?,
+            ),
+            (
+                "received prices are numbers",
+                claim(
+                    &format!("{live_at} body.type=price"),
+                    "received",
+                    rmcp::serde_json::json!({"required": ["price"], "properties": {"price": {"type": "number"}}}),
+                )?,
+            ),
+            (
+                "a received trade",
+                claim(
+                    &format!("{live_at} body.type=trade"),
+                    "received",
+                    rmcp::serde_json::json!({"required": ["symbol", "size", "price"]}),
+                )?,
+            ),
+            (
+                "every received message has a type",
+                claim(
+                    "WS chat.example/{socket}",
+                    "received",
+                    rmcp::serde_json::json!({"required": ["type"]}),
+                )?,
+            ),
+            (
+                "a socket nobody opened",
+                claim(
+                    "WS chat.example/nowhere",
+                    "sent",
+                    rmcp::serde_json::json!({"required": ["type"]}),
+                )?,
+            ),
+        ];
+        let mut first = None;
+        for (what, claim) in proposals {
+            let reply = say(
+                &format!("propose all_captures=true: {what}"),
+                propose_on_all(&store, claim),
+            );
+            first.get_or_insert(reply);
+        }
+        let held = first
+            .as_deref()
+            .and_then(|r| r.lines().nth(1)?.split_whitespace().nth(1));
+        say(
+            "explain the first",
+            explain(&store, held.ok_or("no claim")?),
+        );
+        insta::assert_snapshot!("socket_claims", log);
+        assert!(!log.contains("s3cret"), "a token was echoed");
         Ok(())
     }
 

@@ -608,6 +608,53 @@ impl NamesEndpoint {
     }
 }
 
+/// The text messages one way on a WebSocket conform to a JSON Schema. Checked on
+/// `socket` evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageSchema {
+    /// `WS [host]/path`; `body.name=value` after it keeps the messages with that string
+    /// at that top-level field.
+    pub endpoint: String,
+    pub direction: session::Direction,
+    pub schema: serde_json::Value,
+}
+
+impl MessageSchema {
+    /// Plain sentence shown to the human.
+    fn sentence(&self) -> String {
+        let direction = match self.direction {
+            session::Direction::Sent => "sent",
+            session::Direction::Received => "received",
+        };
+        format!(
+            "Text messages {direction} on `{}` match {}.",
+            self.endpoint,
+            schema_summary(&self.schema)
+        )
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        let endpoint = Endpoint::parse(&self.endpoint).map_err(String::from)?;
+        if endpoint.method != "WS" || endpoint.media().is_some() {
+            return Err(String::from(
+                "a message schema claim needs a socket written `WS [host]/path`, with `body.name=value` after it to keep one kind of message, like `WS chat.example/socket body.type=subscribe`",
+            ));
+        }
+        if !(self.schema.is_object() || self.schema.is_boolean()) {
+            return Err(String::from(
+                "a message schema claim needs an object or boolean schema",
+            ));
+        }
+        if accepts_everything(&self.schema) {
+            return Err(String::from(
+                "this schema accepts every message, so nothing could refute it; say what a message must have",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -626,6 +673,7 @@ pub enum ClaimKind {
     RequestSignature(RequestSignature),
     ResponseSchema(ResponseSchema),
     NamesEndpoint(NamesEndpoint),
+    MessageSchema(MessageSchema),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -665,6 +713,7 @@ impl Claim {
             ClaimKind::RequestSignature(s) => s.endpoint.as_str(),
             ClaimKind::ResponseSchema(r) => r.endpoint.as_str(),
             ClaimKind::NamesEndpoint(n) => n.script.as_str(),
+            ClaimKind::MessageSchema(m) => m.endpoint.as_str(),
         }
     }
 
@@ -722,6 +771,7 @@ impl Claim {
             ClaimKind::RequestSignature(c) => c.sentence(),
             ClaimKind::ResponseSchema(c) => c.sentence(),
             ClaimKind::NamesEndpoint(c) => c.sentence(),
+            ClaimKind::MessageSchema(c) => c.sentence(),
         }
     }
 }
@@ -1171,6 +1221,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::RequestSignature(c) => c.admissible(),
         ClaimKind::ResponseSchema(c) => c.admissible(),
         ClaimKind::NamesEndpoint(c) => c.admissible(),
+        ClaimKind::MessageSchema(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -3419,6 +3470,52 @@ mod tests {
             "a field longer than the record"
         );
         assert!(admit(array(0, vec![], true)).is_err());
+    }
+
+    #[test]
+    fn a_message_schema_is_about_one_way_on_a_socket() {
+        let claim = |endpoint: &str, direction, schema| Claim {
+            kind: ClaimKind::MessageSchema(MessageSchema {
+                endpoint: endpoint.into(),
+                direction,
+                schema,
+            }),
+            premises: BTreeSet::new(),
+        };
+        let asks = serde_json::json!({"required": ["type", "channel"], "properties": {"type": {"const": "subscribe"}, "channel": {"type": "string"}}});
+        let socket = "WS chat.example/socket body.type=subscribe";
+        let sent = claim(socket, session::Direction::Sent, asks.clone());
+        insta::assert_snapshot!("message_schema", sent.sentence());
+        assert!(admit(sent).is_ok());
+        let received = claim(
+            "WS chat.example/socket",
+            session::Direction::Received,
+            asks.clone(),
+        );
+        assert!(
+            received
+                .sentence()
+                .starts_with("Text messages received on `WS chat.example/socket`")
+        );
+        assert!(admit(received).is_ok());
+        let refused = [
+            claim(
+                "GET chat.example/socket",
+                session::Direction::Sent,
+                asks.clone(),
+            ),
+            claim(
+                "WS chat.example/socket type=text/plain",
+                session::Direction::Sent,
+                asks.clone(),
+            ),
+            claim("WS chat.example", session::Direction::Sent, asks),
+            claim(socket, session::Direction::Sent, serde_json::json!({})),
+            claim(socket, session::Direction::Sent, serde_json::json!([1])),
+        ];
+        for claim in refused {
+            assert!(admit(claim.clone()).is_err(), "{claim:?}");
+        }
     }
 
     #[test]

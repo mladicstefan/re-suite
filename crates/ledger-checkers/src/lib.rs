@@ -11,12 +11,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
+use ledger_core::session::{Direction, Message, Socket};
 use ledger_core::traffic::{Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
-    MemoryLayout, Mismatch, NamesEndpoint, RequestSignature, ResponseSchema, Session, SigAlgorithm,
-    SigEncoding, SignedPart, TechnologyFacts, Verdict, media_type,
+    MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, RequestSignature, ResponseSchema,
+    Session, SigAlgorithm, SigEncoding, SignedPart, TechnologyFacts, Verdict, media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -99,12 +100,8 @@ fn replay<E: Sync>(
         .collect();
     let disagree = failures.len();
     match failures.into_iter().min() {
-        Some((_, at, mut detail)) => {
-            // A validator can quote a whole response; a counterexample stays a sentence.
-            if let Some((cut, _)) = detail.char_indices().nth(MAX_DETAIL) {
-                detail.truncate(cut);
-                detail.push('…');
-            }
+        Some((_, at, detail)) => {
+            let mut detail = bounded(detail);
             if disagree > 1 {
                 detail = format!(
                     "{detail} ({disagree} of {runs} captures disagree; this is the smallest)"
@@ -122,6 +119,16 @@ fn replay<E: Sync>(
         },
         None => Verdict::Held { runs },
     }
+}
+
+/// A counterexample's detail cut to [`MAX_DETAIL`] characters: a validator can quote a
+/// whole response, and a counterexample stays a sentence.
+fn bounded(mut detail: String) -> String {
+    if let Some((cut, _)) = detail.char_indices().nth(MAX_DETAIL) {
+        detail.truncate(cut);
+        detail.push('…');
+    }
+    detail
 }
 
 /// A snapshot and, when it was captured from a running process, what a human saw then.
@@ -489,6 +496,155 @@ impl Checker<'_> for BodySchemaChecker {
         Ok(replay(evidence, deadline, |exchange| {
             json_matches(&v, exchange.request.body.as_ref(), "request")
         }))
+    }
+}
+
+pub struct MessageSchemaChecker;
+
+impl Checker<'_> for MessageSchemaChecker {
+    const ID: &'static str = "message_schema";
+    const VERSION: u32 = 1;
+    type Claim = MessageSchema;
+    type Evidence = Socket;
+
+    /// Every message the claim keeps, socket by socket in the order given. The first
+    /// that fails is the counterexample, named by its place on its socket; the payload is
+    /// not quoted, since a message can hold a token.
+    fn check(
+        &self,
+        claim: &MessageSchema,
+        evidence: &[Item<Socket>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        let schema = jsonschema::validator_for(&claim.schema)
+            .map_err(|e| CheckError::InvalidClaim(e.to_string()))?;
+        let endpoint =
+            Endpoint::parse(&claim.endpoint).map_err(|e| CheckError::InvalidClaim(e.into()))?;
+        let fields = endpoint.body_fields();
+        let (mut runs, mut failed, mut first) = (0_u64, 0_u64, None);
+        for item in evidence {
+            let messages = &item.data.messages;
+            for (n, message) in messages.iter().enumerate() {
+                if n % 1024 == 0 && Instant::now() >= deadline {
+                    return Ok(Verdict::Inconclusive {
+                        reason: "time limit reached before all messages were replayed".into(),
+                    });
+                }
+                let Some(json) = picked(claim.direction, &fields, message) else {
+                    continue;
+                };
+                runs += 1;
+                let why = json.and_then(|json| schema.validate(&json).map_err(|e| failure(&e)));
+                if let Err(why) = why {
+                    failed += 1;
+                    first.get_or_insert_with(|| {
+                        let place =
+                            format!("message {} of {} on the socket", n + 1, messages.len());
+                        (
+                            item.id.clone(),
+                            format!("{place}, at {} ms: {why}", message.at),
+                        )
+                    });
+                }
+            }
+        }
+        Ok(match (first, NonZeroU64::new(runs)) {
+            (Some((evidence, detail)), _) => {
+                let mut detail = bounded(detail);
+                if failed > 1 {
+                    detail = format!(
+                        "{detail} ({failed} of {runs} messages disagree; this is the first)"
+                    );
+                }
+                Verdict::Refuted {
+                    counterexample: Counterexample { evidence, detail },
+                }
+            }
+            (None, Some(runs)) => Verdict::Held { runs },
+            (None, None) => Verdict::Inconclusive {
+                reason: "no message is about the claim".into(),
+            },
+        })
+    }
+}
+
+/// What failed, without the value that failed it: the keyword, where in the message,
+/// and where in the schema.
+fn failure(error: &jsonschema::ValidationError<'_>) -> String {
+    let at = match error.instance_path().as_str() {
+        "" => "the top level",
+        path => path,
+    };
+    format!(
+        "fails `{}` at {at} (schema {})",
+        error.kind().keyword(),
+        error.schema_path().as_str()
+    )
+}
+
+/// A message a message claim speaks about, read as JSON: a text message in the claim's
+/// direction that has every body field its scope names. `None` for one it says nothing
+/// about; without a body field in the scope, a text that is not JSON is about it and fails.
+fn picked(
+    direction: Direction,
+    fields: &[(String, String)],
+    message: &Message,
+) -> Option<Result<serde_json::Value, String>> {
+    let Body::Text(text) = &message.payload else {
+        return None;
+    };
+    if message.direction != direction {
+        return None;
+    }
+    let json = serde_json::from_str::<serde_json::Value>(text);
+    if fields.is_empty() {
+        return Some(json.map_err(|e| format!("is not JSON: {e}")));
+    }
+    let json = json.ok()?;
+    let has = |(name, value): &(String, String)| {
+        json.get(name).and_then(serde_json::Value::as_str) == Some(value.as_str())
+    };
+    fields.iter().all(has).then_some(Ok(json))
+}
+
+/// Whether a socket is one a message claim speaks about: opened at the claim's address,
+/// with at least one message the claim keeps. Never true for another kind of claim.
+#[must_use]
+pub fn socket_is_about(claim: &ClaimKind, socket: &Socket) -> bool {
+    socket_not_about(claim, socket).is_none()
+}
+
+/// What a socket a claim says nothing about is, or `None` if the claim speaks about it.
+fn socket_not_about(claim: &ClaimKind, socket: &Socket) -> Option<String> {
+    let address = socket.address.as_str();
+    // The query string can hold keys and tokens, so it stays out of the message.
+    let shown = || {
+        format!(
+            "a socket at `{}`",
+            address.split(['?', '#']).next().unwrap_or_default()
+        )
+    };
+    let ClaimKind::MessageSchema(c) = claim else {
+        return Some(shown());
+    };
+    let Ok(endpoint) = Endpoint::parse(&c.endpoint) else {
+        return Some(shown());
+    };
+    if !endpoint.matches_line("WS", address) {
+        return Some(shown());
+    }
+    let fields = endpoint.body_fields();
+    let kept = (socket.messages.iter()).any(|m| picked(c.direction, &fields, m).is_some());
+    (!kept).then(|| format!("{} with no message the claim keeps", shown()))
+}
+
+/// The evidence as sockets: each must be a socket the claim is about.
+fn sockets(evidence: &[Raw<'_>], claim: &ClaimKind) -> Result<Vec<Item<Socket>>, CheckError> {
+    let items = decode(EvidenceKind::Socket, Socket::MAX, evidence, Socket::read)?;
+    let outside = (items.iter()).find_map(|i| Some((i, socket_not_about(claim, &i.data)?)));
+    match outside {
+        Some((item, what)) => Err(CheckError::NotApplicable(item.id.clone(), what)),
+        None => Ok(items),
     }
 }
 
@@ -1174,7 +1330,7 @@ impl Checker<'_> for NamesEndpointChecker {
 
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 15] = [
+pub const CHECKERS: [(&str, u32); 16] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1190,6 +1346,7 @@ pub const CHECKERS: [(&str, u32); 15] = [
     (SignatureChecker::ID, SignatureChecker::VERSION),
     (SchemaChecker::ID, SchemaChecker::VERSION),
     (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
+    (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1212,6 +1369,7 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::MemoryLayout(_) => (MemoryLayoutChecker::ID, MemoryLayoutChecker::VERSION),
         ClaimKind::RequestSignature(_) => (SignatureChecker::ID, SignatureChecker::VERSION),
         ClaimKind::ResponseSchema(_) => (SchemaChecker::ID, SchemaChecker::VERSION),
+        ClaimKind::MessageSchema(_) => (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
     };
     CheckerRef {
         id: id.to_owned(),
@@ -1292,7 +1450,8 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
         | ClaimKind::Format(_)
         | ClaimKind::CallEdge(_)
         | ClaimKind::UsesTechnology(_)
-        | ClaimKind::NamesEndpoint(_) => None,
+        | ClaimKind::NamesEndpoint(_)
+        | ClaimKind::MessageSchema(_) => None,
     }
 }
 
@@ -1736,6 +1895,13 @@ pub fn check_claim(
         ClaimKind::ResponseSchema(c) => {
             run(&SchemaChecker, id, c, exchanges(evidence, claim), limit)
         }
+        ClaimKind::MessageSchema(c) => run(
+            &MessageSchemaChecker,
+            id,
+            c,
+            sockets(evidence, claim),
+            limit,
+        ),
         ClaimKind::RequestSignature(c) => {
             // The key travels with the captures as secret evidence; it is not a capture.
             let captures: Vec<Raw<'_>> = (evidence.iter())
@@ -3402,6 +3568,129 @@ mod tests {
         let v = SchemaChecker.check(&claim, &[item(b"ok", ok), item(b"bad", bad)], soon())?;
         assert!(
             matches!(v, Verdict::Refuted { counterexample } if counterexample.detail.contains("/level"))
+        );
+        Ok(())
+    }
+    /// A socket with these messages, each 10 ms after the one before.
+    fn socket(address: &str, messages: Vec<(Direction, Body)>) -> Result<Socket, CheckError> {
+        let address = ledger_core::session::Address::new(address);
+        let page = ledger_core::session::Address::new("https://chat.example/");
+        let (Ok(address), Ok(page)) = (address, page) else {
+            return Err(CheckError::InvalidClaim("an address is empty".into()));
+        };
+        let messages = (messages.into_iter().zip(0..))
+            .map(|((direction, payload), n)| Message {
+                at: n * 10,
+                direction,
+                payload,
+            })
+            .collect();
+        Ok(Socket {
+            address,
+            page,
+            at: 40,
+            messages,
+            dropped: 0,
+        })
+    }
+
+    fn message_claim(endpoint: &str, direction: Direction, schema: serde_json::Value) -> ClaimKind {
+        ClaimKind::MessageSchema(MessageSchema {
+            endpoint: endpoint.into(),
+            direction,
+            schema,
+        })
+    }
+
+    #[test]
+    fn a_message_claim_holds_on_the_messages_it_keeps_and_names_the_first_that_fails()
+    -> Result<(), CheckError> {
+        use Direction::{Received, Sent};
+        let text = |direction, t: &str| (direction, Body::Text(t.into()));
+        let chat = socket(
+            "wss://chat.example/socket?token=s3cret",
+            vec![
+                text(Sent, r#"{"type": "subscribe", "channel": "prices"}"#),
+                (Sent, Body::Base64("AQID".into())),
+                text(Sent, r#"{"type": "ping"}"#),
+                text(Received, r#"{"type": "price", "price": 101.5}"#),
+                text(Received, r#"{"type": "price", "price": "s3cret"}"#),
+                text(Received, "s3cret, not JSON"),
+            ],
+        )?;
+        let stored =
+            serde_json::to_vec(&chat).map_err(|e| CheckError::InvalidClaim(e.to_string()))?;
+        let id = EvidenceId::of(&stored);
+        let evidence = [(id.clone(), EvidenceKind::Socket, &stored[..])];
+        let check = |claim: &ClaimKind| {
+            check_claim(&ClaimId::of(b"c"), claim, &evidence, Duration::from_secs(5))
+        };
+        let held = |claim| match check(&claim) {
+            Ok(Verdict::Held { runs }) => Ok(runs.get()),
+            other => Err(format!("{other:?}")),
+        };
+        let refuted = |claim| match check(&claim) {
+            Ok(Verdict::Refuted { counterexample }) => {
+                Ok((counterexample.evidence, counterexample.detail))
+            }
+            other => Err(format!("{other:?}")),
+        };
+        let typed = serde_json::json!({"type": "object", "required": ["type"]});
+        let channel = serde_json::json!({"required": ["channel"]});
+        let price = serde_json::json!({"properties": {"price": {"type": "number"}}});
+        let at = "WS chat.example/socket";
+        // The two sent text messages; the binary one is not read.
+        assert_eq!(held(message_claim(at, Sent, typed)), Ok(2));
+        // Only a subscribe message names a channel.
+        let subscribe = format!("{at} body.type=subscribe");
+        assert_eq!(
+            held(message_claim(&subscribe, Sent, channel.clone())),
+            Ok(1)
+        );
+        assert_eq!(
+            refuted(message_claim(at, Sent, channel)),
+            Ok((id.clone(), "message 3 of 6 on the socket, at 20 ms: fails `required` at the top level (schema /required)".into()))
+        );
+        // The payload is not quoted, nor is the query string.
+        let prices = format!("{at} body.type=price");
+        let (_, detail) = refuted(message_claim(&prices, Received, price.clone()))
+            .map_err(CheckError::InvalidClaim)?;
+        assert_eq!(
+            detail,
+            "message 5 of 6 on the socket, at 40 ms: fails `type` at /price (schema /properties/price/type)"
+        );
+        // Without a scope, a text message that is not JSON is about the claim, and fails.
+        let (_, detail) =
+            refuted(message_claim(at, Received, price)).map_err(CheckError::InvalidClaim)?;
+        assert!(
+            detail.starts_with("message 5 of 6")
+                && detail.ends_with("(2 of 3 messages disagree; this is the first)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("s3cret"), "{detail}");
+        // A socket at another address, or with no message the claim keeps, is no evidence for it.
+        let ping = serde_json::json!({"required": ["type"]});
+        for (endpoint, direction) in [
+            ("WS chat.example/other", Sent),
+            ("WS chat.example/socket body.type=hello", Sent),
+            (at, Received),
+        ] {
+            let claim = message_claim(endpoint, direction, ping.clone());
+            let about = socket_is_about(&claim, &chat);
+            let not_evidence = matches!(check(&claim), Err(CheckError::NotApplicable(..)));
+            assert_eq!(
+                (about, not_evidence),
+                (endpoint == at, endpoint != at),
+                "{endpoint}"
+            );
+        }
+        let other = message_claim("WS chat.example/other", Sent, ping);
+        let why = check(&other)
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(
+            why.contains("a socket at `wss://chat.example/socket`") && !why.contains("s3cret"),
+            "{why}"
         );
         Ok(())
     }
