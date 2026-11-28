@@ -1127,6 +1127,7 @@ mod tests {
     use super::*;
     use crate::tools::About;
     use ledger_core::CodeFacts;
+    use std::fmt::Write as _;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1691,6 +1692,98 @@ mod tests {
         );
         let listed = playbooks().map_err(|r| r.to_string())?;
         assert!(!listed.contains("recover-source"), "{listed}");
+        Ok(())
+    }
+
+    /// The cart site before and after a release, as `ledger-capture web` writes them:
+    /// the bundle changed in one module, one script came, one endpoint was renamed.
+    const CART: [&str; 2] = [
+        include_str!("../tests/fixtures/cart.session"),
+        include_str!("../tests/fixtures/cart.v2.session"),
+    ];
+    /// The bundle of the second build.
+    const BUNDLE_V2: &str = include_str!("../tests/fixtures/cart.bundle.v2.js");
+
+    /// A ledger holding both builds of the cart site, imported as an agent imports them,
+    /// and the two sessions' ids, the older first.
+    fn with_both_builds(
+        dir: &Path,
+    ) -> Result<(Arc<Store>, [EvidenceId; 2]), Box<dyn std::error::Error>> {
+        let store = Store::open(dir.join("l.db"))?;
+        let mut ids = Vec::new();
+        for (n, text) in CART.iter().enumerate() {
+            let file = dir.join(format!("cart-{n}.session"));
+            std::fs::write(&file, text)?;
+            let path = file.to_str().ok_or("path")?;
+            crate::tools::add_evidence(&store, EvidenceKind::Session, path)
+                .map_err(|r| r.to_string())?;
+            ids.push(EvidenceId::of(
+                &Session::from_capture(text.as_bytes())?.record,
+            ));
+        }
+        let ids: [EvidenceId; 2] = ids.try_into().map_err(|_| "two sessions")?;
+        Ok((Arc::new(store), ids))
+    }
+
+    #[tokio::test]
+    async fn two_builds_of_a_bundle_differ_in_the_module_that_changed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, sessions) = with_both_builds(dir.path())?;
+        let subject = format!("{} {}", sessions[0], sessions[1]);
+        let ask = || {
+            crate::tools::ask(&store, About::Changes, None, Some(&subject), None)
+                .map_err(|r| r.to_string())
+        };
+        let mut log = format!("before any tool ran\n{}\n\n", ask()?);
+        // The fixtures hold the bundles as the files beside them have them.
+        let scripts = [BUNDLE, BUNDLE_V2].map(|text| EvidenceId::of(text.as_bytes()));
+        for (session, script) in sessions.iter().zip(&scripts) {
+            let record = crate::tools::session(&store, session).map_err(|r| r.to_string())?;
+            assert!(record.scripts().iter().any(|s| s.source == *script));
+            let facts = std::env::var_os(FINGERPRINT.env);
+            let read = [session.clone()].into();
+            let ran = derive_with(Arc::clone(&store), &FINGERPRINT, facts, read).await;
+            ran.map_err(|r| r.to_string())?;
+            let wakaru = std::env::var_os(WAKARU.env);
+            let ran = derive_with(Arc::clone(&store), &WAKARU, wakaru, [script.clone()].into());
+            let tree = ran.await.map_err(|r| r.to_string())?;
+            // As the server does after a run: the reply lays the modules out as files.
+            crate::tools::made(&store, &tree).map_err(|r| r.to_string())?;
+        }
+        let after = ask()?;
+        // Wakaru named the modules by webpack's ids, which the build kept; only the
+        // module the release edited has other text.
+        let v2 = &scripts[1].as_str()[..12];
+        assert!(
+            after.contains(&format!(
+                "\nmodule     changed module-318.js  in script {v2}\n"
+            )),
+            "{after}"
+        );
+        assert!(
+            after.contains("  modules 3 unchanged, 1 changed, 0 removed, 0 added; files in "),
+            "{after}"
+        );
+        assert!(
+            after.contains("\ntechnology Next.js on shop.example  14.2.3 now 14.2.5\n"),
+            "{after}"
+        );
+        // The tree files are where the reply says, one directory per build.
+        let sources = ledger_os::absolute(&store.sources_dir())?;
+        let trees = crate::tools::recovered(&store.snapshot().ledger)
+            .into_values()
+            .map(|tree| sources.join(tree.as_str()).join("module-318.js"))
+            .collect::<Vec<_>>();
+        let texts: Vec<String> = (trees.iter())
+            .map(std::fs::read_to_string)
+            .collect::<Result<_, _>>()?;
+        assert!(texts.iter().any(|t| t.contains("/v1")) && texts.iter().any(|t| t.contains("/v2")));
+        let _ = write!(
+            log,
+            "after both were fingerprinted and both bundles recovered\n{after}\n"
+        );
+        let log = log.replace(&sources.display().to_string(), "<ledger>.sources");
+        insta::assert_snapshot!("changes", log);
         Ok(())
     }
 

@@ -1,0 +1,39 @@
+---
+source: crates/ledger-mcp/src/runner.rs
+expression: log
+---
+before any tool ran
+seq 14
+changes from session ce9bf234bc75 to session dfbfdc80739b
+endpoints: 2 only in the older, 2 only in the newer, 1 seen differently, 2 alike
+scripts: 0 unchanged, 0 moved, 1 changed, 0 removed, 1 added
+sockets: 0 only in the older, 0 only in the newer, 0 in both
+technologies: not compared until both sessions are fingerprinted: add_evidence kind=technology_facts tool=fingerprint inputs=["ce9bf234bc75"] and inputs=["dfbfdc80739b"]
+only older  GET api.shop.example/v1/cart/me  1 capture  status 200  type application/json
+only older  POST api.shop.example/v1/events  1 capture  status 204
+only newer  GET api.shop.example/v2/cart/me  1 capture  status 200  type application/json
+only newer  GET shop.example/static/js/chat.js  1 capture  status 200  type application/javascript
+differs    GET shop.example/logo.png  1 capture  status 200  type image/png; now 1 capture  status 200  type image/webp
+changed    https://shop.example/static/js/main.js  script c37b170ad6ba now 7fe545c3a764  modules not compared until both have a tree: add_evidence kind=source_tree tool=wakaru inputs=["c37b170ad6ba"] and add_evidence kind=source_tree tool=wakaru inputs=["7fe545c3a764"]
+added      https://shop.example/static/js/chat.js  script e62a0f243366  no tree yet: add_evidence kind=source_tree tool=wakaru inputs=["e62a0f243366"]
+end
+next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common
+
+after both were fingerprinted and both bundles recovered
+seq 27
+changes from session ce9bf234bc75 to session dfbfdc80739b
+endpoints: 2 only in the older, 2 only in the newer, 1 seen differently, 2 alike
+scripts: 0 unchanged, 0 moved, 1 changed, 0 removed, 1 added
+sockets: 0 only in the older, 0 only in the newer, 0 in both
+technologies: 1 at another version
+only older  GET api.shop.example/v1/cart/me  1 capture  status 200  type application/json
+only older  POST api.shop.example/v1/events  1 capture  status 204
+only newer  GET api.shop.example/v2/cart/me  1 capture  status 200  type application/json
+only newer  GET shop.example/static/js/chat.js  1 capture  status 200  type application/javascript
+differs    GET shop.example/logo.png  1 capture  status 200  type image/png; now 1 capture  status 200  type image/webp
+changed    https://shop.example/static/js/main.js  script c37b170ad6ba now 7fe545c3a764  modules 3 unchanged, 1 changed, 0 removed, 0 added; files in <ledger>.sources/209c3c277e462aa6bcdd189678b3377a8f9adfe08eb7016d49ded6d21b99159a and <ledger>.sources/2ff8186398551ee4638f60e5677873c7587559e36054bd7ba66fae82a0675dcd
+module     changed module-318.js  in script 7fe545c3a764
+added      https://shop.example/static/js/chat.js  script e62a0f243366  no tree yet: add_evidence kind=source_tree tool=wakaru inputs=["e62a0f243366"]
+technology Next.js on shop.example  14.2.3 now 14.2.5
+end
+next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common

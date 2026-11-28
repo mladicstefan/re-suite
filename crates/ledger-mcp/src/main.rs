@@ -38,7 +38,8 @@ struct AskArgs {
     about: About,
     /// Claim id, for about=claim and about=affected.
     claim: Option<String>,
-    /// Type name or endpoint, for about=subject; a playbook's id, for about=playbooks.
+    /// Type name or endpoint, for about=subject; a playbook's id, for about=playbooks;
+    /// two session ids, older first, for about=changes.
     subject: Option<String>,
     /// To continue a list: what the last line of the previous page gives.
     after: Option<String>,
@@ -129,7 +130,7 @@ impl LedgerServer {
     }
 
     #[tool(
-        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which captured endpoints no claim covers, or which playbooks apply. Lists come 50 rows at a time."
+        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which captured endpoints no claim covers, which playbooks apply, or what changed between two sessions. Lists come 50 rows at a time."
     )]
     async fn ask(&self, Parameters(args): Parameters<AskArgs>) -> Result<String, ErrorData> {
         self.blocking("ask", move |store| {

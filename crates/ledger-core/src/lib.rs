@@ -9,6 +9,7 @@ use std::ops::Bound;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub mod changes;
 pub mod code_facts;
 pub use code_facts::CodeFacts;
 pub mod format;

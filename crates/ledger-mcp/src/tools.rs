@@ -14,9 +14,10 @@ use ledger_checkers::{
     CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
     har_exchanges, is_about, socket_is_about,
 };
+use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::session::{Direction, Script, Socket, SourceMap};
-use ledger_core::source_tree::Split;
+use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
     BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CodeFacts, CoreError, Endpoint,
@@ -564,6 +565,9 @@ pub enum About {
     Playbooks,
     /// Which captured endpoints no claim covers yet, most captures first.
     Uncovered,
+    /// What changed from one session to a later one: endpoints, scripts and their
+    /// modules, technology versions. Needs `subject`.
+    Changes,
 }
 
 /// Whether a claim belongs in the list being asked for.
@@ -616,6 +620,7 @@ pub fn ask(
         }
         About::OnHold => Box::new(|_, _, status| status == Status::Blocked),
         About::Uncovered => return uncovered(store, &snapshot, after),
+        About::Changes => return changes(store, &snapshot, subject, after),
         About::Affected => {
             let id = find_claim(ledger, claim.ok_or_else(|| needs("affected", "claim"))?)?;
             let affected: BTreeSet<&ClaimId> = ledger.dependents(&id).into_iter().collect();
@@ -674,20 +679,7 @@ pub fn coverage(
     store: &Store,
     ledger: &Ledger,
 ) -> Result<(usize, Vec<traffic::Group>, Vec<bool>), Rejection> {
-    let (mut ids, mut captured) = (Vec::new(), Vec::new());
-    let mut cursor: Option<String> = None;
-    loop {
-        let chunk = store.http_evidence(cursor.as_deref(), 500)?;
-        let more = chunk.len() == 500;
-        cursor = chunk.last().map(|(id, _)| id.clone());
-        for (id, indexed) in chunk {
-            ids.push(id);
-            captured.push(indexed);
-        }
-        if !more {
-            break;
-        }
-    }
+    let (ids, captured) = indexed(store)?;
     let groups = traffic::group(&captured);
     let standing: Vec<&ClaimKind> = (ledger.claims().zip(ledger.statuses()))
         .filter(|(_, (_, status))| !matches!(status, Status::Refuted | Status::Retracted))
@@ -733,7 +725,8 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
     );
     let page: Vec<usize> = order.iter().copied().skip(from).take(PAGE).collect();
     for &g in &page {
-        let _ = writeln!(out, "{}", group_row(&groups[g], &shown(g), covered[g]));
+        let covered = if covered[g] { "covered" } else { "uncovered" };
+        let _ = writeln!(out, "{}", group_row(&groups[g], &shown(g), covered));
     }
     match (page.last(), order.len() > from + PAGE) {
         (Some(&last), true) => {
@@ -758,9 +751,14 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// One row of `ask about=uncovered`: whether a claim covers the group, its endpoint,
-/// how many captures it has and what was seen of them, each list bounded.
-fn group_row(group: &traffic::Group, endpoint: &str, covered: bool) -> String {
+/// One row about a group of captures: what it is (`covered`, `only older`), its
+/// endpoint, then what [`seen`] says of it.
+fn group_row(group: &traffic::Group, endpoint: &str, label: &str) -> String {
+    format!("{label:<9}  {endpoint}  {}", seen(group))
+}
+
+/// How many captures a group has and what was seen of them, each list bounded.
+fn seen(group: &traffic::Group) -> String {
     let listed = |values: Vec<String>| {
         let more = values.len().saturating_sub(LISTED_VALUES);
         let mut text = values
@@ -780,11 +778,7 @@ fn group_row(group: &traffic::Group, endpoint: &str, covered: bool) -> String {
         1 => "1 capture".to_owned(),
         n => format!("{n} captures"),
     };
-    let mut row = format!(
-        "{:<9}  {endpoint}  {captures}  status {}",
-        if covered { "covered" } else { "uncovered" },
-        listed(statuses)
-    );
+    let mut row = format!("{captures}  status {}", listed(statuses));
     if !group.media_types.is_empty() {
         let _ = write!(
             row,
@@ -807,6 +801,411 @@ fn group_row(group: &traffic::Group, endpoint: &str, covered: bool) -> String {
         }
     }
     row
+}
+
+/// Every indexed capture: their ids, and in step what the index holds of each.
+fn indexed(store: &Store) -> Result<(Vec<String>, Vec<Indexed>), Rejection> {
+    let (mut ids, mut captured) = (Vec::new(), Vec::new());
+    let mut cursor: Option<String> = None;
+    loop {
+        let chunk = store.http_evidence(cursor.as_deref(), 500)?;
+        let more = chunk.len() == 500;
+        cursor = chunk.last().map(|(id, _)| id.clone());
+        for (id, indexed) in chunk {
+            ids.push(id);
+            captured.push(indexed);
+        }
+        if !more {
+            return Ok((ids, captured));
+        }
+    }
+}
+
+/// A row of a list: the key `after` takes back to continue after it, and its text.
+type Row = (String, String);
+
+/// One page of `rows`, after the row whose key is `after`, and the line saying how to
+/// get the next.
+fn page_of(rows: &[Row], after: Option<&str>) -> Result<String, Rejection> {
+    let from = match after {
+        None => 0,
+        Some(text) => rows.iter().position(|(key, _)| key == text).map(|at| at + 1).ok_or_else(|| {
+            reject(
+                "row_unknown",
+                text,
+                "No row of the list has this key.",
+                "Give `after` what the `more:` line of the previous page gives, or ask again without it.",
+            )
+        })?,
+    };
+    let mut out = String::new();
+    for (_, text) in rows.iter().skip(from).take(PAGE) {
+        let _ = writeln!(out, "{text}");
+    }
+    if rows.len() > from + PAGE {
+        let _ = writeln!(
+            out,
+            "more: ask again with after={}",
+            rows[from + PAGE - 1].0
+        );
+    } else {
+        out.push_str(if rows.is_empty() {
+            "nothing\n"
+        } else {
+            "end\n"
+        });
+    }
+    Ok(out)
+}
+
+/// The two sessions `subject` names, the older first.
+fn two_sessions<'l>(
+    ledger: &'l Ledger,
+    subject: &'l str,
+) -> Result<[&'l EvidenceId; 2], Rejection> {
+    let named: Vec<&str> = subject.split_whitespace().collect();
+    let &[older, newer] = named.as_slice() else {
+        let held: Vec<&str> = (ledger.evidence_of(EvidenceKind::Session))
+            .map(|id| short(id.as_str()))
+            .collect();
+        let held = match held.len() {
+            0 => "none".to_owned(),
+            n if n > LISTED => format!("{} and {} more", held[..LISTED].join(", "), n - LISTED),
+            _ => held.join(", "),
+        };
+        return Err(reject(
+            "argument_missing",
+            "subject",
+            format!(
+                "about=changes needs `subject`: two session ids, the older first. Sessions in this ledger: {held}."
+            ),
+            "Call ask again with both ids, the one captured earlier first.",
+        ));
+    };
+    let find = |text: &'l str| {
+        let id = only(ledger.evidence_starting(text), text, unknown_evidence)?;
+        if ledger.evidence_kind(id) == Some(EvidenceKind::Session) {
+            return Ok(id);
+        }
+        let message = "about=changes compares two sessions, and this is not one.";
+        let next = "Give the ids of two sessions, the older first.";
+        Err(reject("evidence_not_a_session", text, message, next))
+    };
+    Ok([find(older)?, find(newer)?])
+}
+
+/// The stored source tree `id`.
+fn source_tree(store: &Store, id: &EvidenceId) -> Result<SourceTree, Rejection> {
+    let bytes = store
+        .evidence(id)?
+        .ok_or_else(|| unknown_evidence(id.as_str()))?;
+    SourceTree::read(&bytes).map_err(|why| {
+        let next = "Tell the human: the stored record no longer reads.";
+        reject("evidence_malformed", id, format!("{why}."), next)
+    })
+}
+
+/// What the rules read in the responses of the session `id`, if a fingerprint run read
+/// them; of several runs, the first by id.
+fn facts_of(
+    store: &Store,
+    ledger: &Ledger,
+    id: &EvidenceId,
+) -> Result<Option<TechnologyFacts>, Rejection> {
+    let read = |facts: &&EvidenceId| {
+        (ledger.derivation_of(facts)).is_some_and(|(_, inputs)| inputs.contains(id))
+    };
+    let Some(facts) = ledger.evidence_of(EvidenceKind::TechnologyFacts).find(read) else {
+        return Ok(None);
+    };
+    let bytes = (store.evidence(facts)?).ok_or_else(|| unknown_evidence(facts.as_str()))?;
+    let facts = rmcp::serde_json::from_slice(&bytes).map_err(|e| StoreError::Core(e.into()))?;
+    Ok(Some(facts))
+}
+
+/// What changed from one session to a later one, one page at a time: the endpoints
+/// their captures show, their scripts, the modules of each changed script and the
+/// versions of the technologies the rules read. `subject` is the two sessions' ids,
+/// the older first.
+fn changes(
+    store: &Store,
+    snapshot: &Snapshot,
+    subject: Option<&str>,
+    after: Option<&str>,
+) -> Result<String, Rejection> {
+    let ledger = &snapshot.ledger;
+    let ids = two_sessions(ledger, subject.unwrap_or_default())?;
+    let records = [session(store, ids[0])?, session(store, ids[1])?];
+    let (stored, all) = indexed(store)?;
+    let index: BTreeMap<&str, &Indexed> = (stored.iter().map(String::as_str)).zip(&all).collect();
+    // An exchange the index lacks did not parse when it was stored, and shows nothing.
+    let per_session = records.each_ref().map(|record| {
+        let sent = record.exchanges().iter();
+        let found = sent.filter_map(|sent| index.get(sent.exchange.as_str()));
+        found.map(|indexed| (*indexed).clone()).collect::<Vec<_>>()
+    });
+    let recovered = recovered(ledger);
+    let mut trees = BTreeMap::new();
+    for script in records.iter().flat_map(Session::scripts) {
+        if let Some(tree) = recovered.get(&script.source) {
+            trees.insert(script.source.clone(), source_tree(store, tree)?);
+        }
+    }
+    let facts = [
+        facts_of(store, ledger, ids[0])?,
+        facts_of(store, ledger, ids[1])?,
+    ];
+    let [old_sockets, new_sockets] = records.each_ref().map(|record| {
+        let named = record.sockets().iter();
+        named
+            .map(|id| stored_socket(store, id))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    let sockets = [old_sockets?, new_sockets?];
+    let side = |n: usize| Side {
+        captured: &per_session[n],
+        scripts: records[n].scripts(),
+        trees: &trees,
+        sockets: &sockets[n],
+        technologies: facts[n].as_ref(),
+    };
+    let found = compare(side(0), side(1));
+    let (older, newer) = (short(ids[0].as_str()), short(ids[1].as_str()));
+    let mut out = format!("changes from session {older} to session {newer}\n");
+    let mut rows = Vec::new();
+    out.push_str(&endpoint_rows(&found.endpoints, &mut rows));
+    out.push_str(&script_rows(store, ledger, &found.scripts, &mut rows));
+    out.push_str(&socket_rows(&found.sockets, &mut rows));
+    if let Some(versions) = &found.versions {
+        out.push_str(&version_rows(versions, &mut rows));
+    } else {
+        let lacking = (ids.iter().zip(&facts)).filter(|(_, facts)| facts.is_none());
+        let calls: Vec<String> = lacking
+            .map(|(id, _)| format!("inputs=[\"{}\"]", short(id.as_str())))
+            .collect();
+        let _ = writeln!(
+            out,
+            "technologies: not compared until both sessions are fingerprinted: add_evidence kind=technology_facts tool=fingerprint {}",
+            calls.join(" and ")
+        );
+    }
+    out.push_str(&page_of(&rows, after)?);
+    out.push_str("next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common");
+    Ok(stamp(snapshot, &out))
+}
+
+/// The rows of the endpoints the two sessions show differently, and the line that counts them.
+fn endpoint_rows(endpoints: &Endpoints, rows: &mut Vec<Row>) -> String {
+    let shown = |group: &traffic::Group| cut(&group.endpoint, SHOWN_ENDPOINT);
+    for (label, groups) in [
+        ("only older", &endpoints.only_older),
+        ("only newer", &endpoints.only_newer),
+    ] {
+        for group in groups {
+            let endpoint = shown(group);
+            rows.push((
+                format!("{label} {endpoint}"),
+                group_row(group, &endpoint, label),
+            ));
+        }
+    }
+    for (was, now) in &endpoints.differ {
+        let endpoint = shown(was);
+        let row = format!(
+            "{}; now {}",
+            group_row(was, &endpoint, "differs"),
+            seen(now)
+        );
+        rows.push((format!("differs {endpoint}"), row));
+    }
+    format!(
+        "endpoints: {} only in the older, {} only in the newer, {} seen differently, {} alike\n",
+        endpoints.only_older.len(),
+        endpoints.only_newer.len(),
+        endpoints.differ.len(),
+        endpoints.alike
+    )
+}
+
+/// Where the modules of the tree `id` are laid out as files.
+fn tree_dir(store: &Store, id: &EvidenceId) -> String {
+    let dir = store.sources_dir().join(id.as_str());
+    ledger_os::absolute(&dir)
+        .unwrap_or(dir)
+        .display()
+        .to_string()
+}
+
+/// Where a script was loaded from, as it is shown.
+fn address_of(script: &Script) -> &str {
+    shown(script.address.as_str())
+}
+
+/// The call that recovers a script's source.
+fn recover(script: &Script) -> String {
+    let id = short(script.source.as_str());
+    format!("add_evidence kind=source_tree tool=wakaru inputs=[\"{id}\"]")
+}
+
+/// The rows of the scripts that changed, each changed one followed by its modules, and
+/// the line that counts them.
+fn script_rows(
+    store: &Store,
+    ledger: &Ledger,
+    scripts: &[ScriptChange<'_>],
+    rows: &mut Vec<Row>,
+) -> String {
+    let trees = recovered(ledger);
+    let id = |script: &Script| short(script.source.as_str()).to_owned();
+    let tree = |script: &Script| {
+        trees.get(&script.source).map_or_else(
+            || format!("no tree yet: {}", recover(script)),
+            |tree| format!("tree {}", short(tree.as_str())),
+        )
+    };
+    let row = |label: &str, at: &str, text: String| -> Row {
+        (format!("{label} {at}"), format!("{label:<10} {text}"))
+    };
+    let mut counts = [0_usize; 5];
+    for change in scripts {
+        match change {
+            ScriptChange::Unchanged(_) => counts[0] += 1,
+            ScriptChange::Moved { older, newer } => {
+                let (was, now) = (address_of(older), address_of(newer));
+                rows.push(row(
+                    "moved",
+                    now,
+                    format!("{was}  now {now}  script {}", id(newer)),
+                ));
+                counts[1] += 1;
+            }
+            ScriptChange::Changed {
+                older,
+                newer,
+                modules,
+            } => {
+                let (was, now) = (address_of(older), address_of(newer));
+                let place = if was == now {
+                    now.to_owned()
+                } else {
+                    format!("{was}  now {now}")
+                };
+                let script = format!("{place}  script {} now {}", id(older), id(newer));
+                let dir = |s: &Script| trees.get(&s.source).map(|t| tree_dir(store, t));
+                let text = if let (Some(m), Some(was), Some(now)) =
+                    (modules, dir(older), dir(newer))
+                {
+                    // Text that moved to another path is how far the tool's names held.
+                    let renamed = match m.unchanged.iter().filter(|(a, b)| a != b).count() {
+                        0 => String::new(),
+                        n => format!(" ({n} under another path)"),
+                    };
+                    format!(
+                        "{script}  modules {} unchanged{renamed}, {} changed, {} removed, {} added; files in {was} and {now}",
+                        m.unchanged.len(),
+                        m.changed.len(),
+                        m.removed.len(),
+                        m.added.len(),
+                    )
+                } else {
+                    let lacking = [older, newer]
+                        .into_iter()
+                        .filter(|s| !trees.contains_key(&s.source));
+                    let calls: Vec<String> = lacking.map(|s| recover(s)).collect();
+                    format!(
+                        "{script}  modules not compared until both have a tree: {}",
+                        calls.join(" and ")
+                    )
+                };
+                rows.push(row("changed", now, text));
+                if let Some(modules) = modules {
+                    module_rows(now, &id(newer), modules, rows);
+                }
+                counts[2] += 1;
+            }
+            ScriptChange::Removed(script) => {
+                let at = address_of(script);
+                let text = format!("{at}  script {}  {}", id(script), tree(script));
+                rows.push(row("removed", at, text));
+                counts[3] += 1;
+            }
+            ScriptChange::Added(script) => {
+                let at = address_of(script);
+                let text = format!("{at}  script {}  {}", id(script), tree(script));
+                rows.push(row("added", at, text));
+                counts[4] += 1;
+            }
+        }
+    }
+    let [unchanged, moved, changed, removed, added] = counts;
+    format!(
+        "scripts: {unchanged} unchanged, {moved} moved, {changed} changed, {removed} removed, {added} added\n"
+    )
+}
+
+/// One row per module of a changed script that changed, went or came, after the
+/// script's own row.
+fn module_rows(at: &str, script: &str, modules: &Modules<'_>, rows: &mut Vec<Row>) {
+    let path = |path: &ModulePath| cut(path.as_str(), SENTENCE);
+    let changed = (modules.changed.iter()).map(|(was, now)| {
+        let named = if was == now {
+            path(now)
+        } else {
+            format!("{} now {}", path(was), path(now))
+        };
+        ("changed", named)
+    });
+    let removed = (modules.removed.iter()).map(|was| ("removed", path(was)));
+    let added = (modules.added.iter()).map(|now| ("added", path(now)));
+    for (label, named) in changed.chain(removed).chain(added) {
+        rows.push((
+            format!("module {label} {at} {named}"),
+            format!("{:<10} {label} {named}  in script {script}", "module"),
+        ));
+    }
+}
+
+/// The rows of the sockets only one session opened, and the line that counts them.
+fn socket_rows(sockets: &Sockets<'_>, rows: &mut Vec<Row>) -> String {
+    for (side, addresses) in [
+        ("older", &sockets.only_older),
+        ("newer", &sockets.only_newer),
+    ] {
+        for address in addresses {
+            let address = shown(address);
+            let text = format!("{:<10} only in the {side}  {address}", "socket");
+            rows.push((format!("socket {side} {address}"), text));
+        }
+    }
+    let (older, newer) = (sockets.only_older.len(), sockets.only_newer.len());
+    format!(
+        "sockets: {older} only in the older, {newer} only in the newer, {} in both\n",
+        sockets.both
+    )
+}
+
+/// The rows of the technologies read at other versions, and the line that counts them.
+fn version_rows(versions: &[Version<'_>], rows: &mut Vec<Row>) -> String {
+    let named = |versions: &BTreeSet<String>| match versions.len() {
+        0 => "no version".to_owned(),
+        _ => cut(
+            &versions.iter().cloned().collect::<Vec<_>>().join("/"),
+            SENTENCE,
+        ),
+    };
+    for version in versions {
+        let (host, name) = (cut(version.host, SENTENCE), cut(version.name, SENTENCE));
+        rows.push((
+            format!("technology {host} {name}"),
+            format!(
+                "{:<10} {name} on {host}  {} now {}",
+                "technology",
+                named(version.older),
+                named(version.newer)
+            ),
+        ));
+    }
+    format!("technologies: {} at another version\n", versions.len())
 }
 
 /// One page of the indexed captures whose request line belongs to `endpoint`.
@@ -1119,10 +1518,7 @@ pub fn made(store: &Store, output: &EvidenceId) -> Result<String, Rejection> {
             body.push_str(&read_on_hosts(&facts));
         }
         Some(EvidenceKind::SourceTree) => {
-            let tree = SourceTree::read(&stored()?).map_err(|why| {
-                let next = "Tell the human: the stored record no longer reads.";
-                reject("evidence_malformed", output, format!("{why}."), next)
-            })?;
+            let tree = source_tree(store, output)?;
             body.push_str(&laid_out(store, output, &tree)?);
         }
         Some(EvidenceKind::CodeFacts) => {
@@ -3288,6 +3684,120 @@ mod tests {
             }
         }
         assert_eq!((seen, pages), (120, 3));
+        Ok(())
+    }
+
+    /// Imports a capture file of these exchange lines, each `(url, status)`, and gives
+    /// the session's id.
+    fn session_of(
+        store: &Store,
+        dir: &std::path::Path,
+        name: &str,
+        exchanges: &[(String, u16)],
+    ) -> Result<EvidenceId, Box<dyn std::error::Error>> {
+        let header = r#"{"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}"#;
+        let lines = (exchanges.iter().enumerate()).map(|(at, (url, status))| {
+            rmcp::serde_json::json!({"exchange": {"at": at, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": url}, "response": {"status": status}}}}).to_string()
+        });
+        let text: Vec<String> = std::iter::once(header.to_owned()).chain(lines).collect();
+        let file = dir.join(name);
+        std::fs::write(&file, text.join("\n"))?;
+        add_evidence(store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+            .map_err(|r| r.to_string())?;
+        Ok(EvidenceId::of(
+            &Session::from_capture(text.join("\n").as_bytes())?.record,
+        ))
+    }
+
+    #[test]
+    fn sockets_only_one_session_opened_are_listed_without_their_query() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let chat = include_str!("../tests/fixtures/chat.session");
+        let mut ids = Vec::new();
+        // The next build has no presence socket and opens one for typing instead.
+        for (name, text) in [
+            ("chat.session", chat.to_owned()),
+            (
+                "chat.v2.session",
+                chat.replace("wss://chat.example/presence", "wss://chat.example/typing"),
+            ),
+        ] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, &text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            ids.push(EvidenceId::of(
+                &Session::from_capture(text.as_bytes())?.record,
+            ));
+        }
+        let subject = format!("{} {}", ids[0], ids[1]);
+        let reply =
+            ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
+        for line in [
+            "\nsockets: 1 only in the older, 1 only in the newer, 1 in both\n",
+            "\nsocket     only in the older  wss://chat.example/presence\n",
+            "\nsocket     only in the newer  wss://chat.example/typing\n",
+        ] {
+            assert!(reply.contains(line), "{line:?} not in {reply}");
+        }
+        assert!(
+            !reply.contains("s3cret"),
+            "a query string was echoed: {reply}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changes_are_paged_by_row_and_a_subject_that_names_no_two_sessions_is_refused() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let pages = |from: usize| -> Vec<(String, u16)> {
+            (from..from + PAGE + 7)
+                .map(|n| (format!("https://shop.example/page-{n}"), 200))
+                .collect()
+        };
+        let older = session_of(&store, dir.path(), "older.session", &pages(0))?;
+        let newer = session_of(&store, dir.path(), "newer.session", &pages(PAGE + 7))?;
+        let subject = format!("{} {}", &older.as_str()[..12], &newer.as_str()[..12]);
+        let ask_changes = |subject: Option<&str>, after: Option<&str>| {
+            ask(&store, About::Changes, None, subject, after)
+        };
+        let (mut seen, mut after) = (BTreeSet::new(), None::<String>);
+        for _ in 0..4 {
+            let page = ask_changes(Some(&subject), after.as_deref()).map_err(|r| r.to_string())?;
+            let rows: Vec<&str> = (page.lines()).filter(|l| l.starts_with("only ")).collect();
+            assert!(rows.len() <= PAGE, "{page}");
+            assert!(page.contains("\nendpoints: 57 only in the older, 57 only in the newer, 0 seen differently, 0 alike\n"), "every page counts what it lists: {page}");
+            for row in rows {
+                assert!(seen.insert(row.to_owned()), "listed twice: {row}");
+            }
+            after = (page.lines())
+                .find_map(|l| l.strip_prefix("more: ask again with after="))
+                .map(str::to_owned);
+            if after.is_none() {
+                assert!(page.lines().any(|l| l == "end"), "{page}");
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 2 * (PAGE + 7));
+        let exchange = (store
+            .snapshot()
+            .ledger
+            .evidence_of(EvidenceKind::HttpExchange))
+        .next()
+        .cloned()
+        .ok_or("no exchange")?;
+        let refused = [
+            ask_changes(None, None),
+            ask_changes(Some(&older.as_str()[..12]), None),
+            ask_changes(Some(&format!("{older} {exchange}")), None),
+            ask_changes(Some(&format!("{older} ffff")), None),
+            ask_changes(Some(&subject), Some("only older GET nowhere.example/")),
+        ]
+        .map(rejected);
+        insta::assert_snapshot!("changes_refused", refused.join("\n"));
         Ok(())
     }
 }

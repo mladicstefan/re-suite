@@ -9,7 +9,7 @@ status and a counterexample when it fails. Nothing is ever sent to a live
 target; all checks replay captures.
 
 ## Crate map
-- `crates/ledger-core`: pure sync model (claims, `admit`, events, verdicts, derived status, which tool run made which evidence, the `session` and `source_tree` records, a session's sockets with their messages, captured traffic grouped by endpoint). No IO.
+- `crates/ledger-core`: pure sync model (claims, `admit`, events, verdicts, derived status, which tool run made which evidence, the `session` and `source_tree` records, a session's sockets with their messages, captured traffic grouped by endpoint, what changed between two sessions). No IO.
 - `crates/ledger-os`: everything that differs by operating system, picked at compile time, including the confinement every outside tool runs in (bubblewrap on Linux; elsewhere no tool starts). No other crate uses `#[cfg]` on the system or `std::os`.
 - `crates/ledger-store`: SQLite WAL, single writer thread with group commit, published snapshots, append-only events, evidence files by hash.
 - `crates/ledger-checkers`: offline checkers behind the `Checker` trait.

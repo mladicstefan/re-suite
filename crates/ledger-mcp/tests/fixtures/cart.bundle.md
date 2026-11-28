@@ -36,3 +36,20 @@ show("me");
 
 The euro sign is 3 bytes in UTF-8, so module 907 starts at a byte offset that differs
 from its offset in characters. The file ends with one line break.
+
+## The next build
+
+`cart.bundle.v2.js` is the same bundle after a release that edited module 318 only:
+`BASE` is `https://api.shop.example/v2`, and `getCart` also sends `x-client: web`. The
+modules after it start 27 bytes later; their text is the same.
+
+`cart.session` and `cart.v2.session` are the two builds of the site as
+`ledger-capture web` writes them, with each bundle as the script at
+`https://shop.example/static/js/main.js`. From the first to the second:
+
+- the cart request moved from `/v1/cart/me` to `/v2/cart/me`;
+- the bundle changed in module 318;
+- a script was added, `chat.js`;
+- the logo is served as `image/webp`, where it was `image/png`;
+- the page says `X-Powered-By: Next.js 14.2.5`, where it said `14.2.3`;
+- the `POST /v1/events` beacon is gone.
