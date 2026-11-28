@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
-use ledger_core::session::{Direction, Message, Socket};
+use ledger_core::session::{Direction, Frame, Message, Place, Sent, Socket};
 use ledger_core::traffic::{Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
     MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, RequestSignature, ResponseSchema,
-    Session, SigAlgorithm, SigEncoding, SignedPart, TechnologyFacts, Verdict, media_type,
+    SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart, SourceTree, TechnologyFacts, Verdict,
+    media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -34,6 +35,10 @@ pub enum CheckError {
     NotApplicable(EvidenceId, String),
     #[error("evidence {0} is {1} bytes, over the {2} byte limit for its format")]
     TooLarge(EvidenceId, usize, usize),
+    #[error("a call the claim is about is in script {0}, whose source was not given")]
+    ScriptMissing(EvidenceId),
+    #[error("a call the claim is about is in script {0}, and no tree recovered from it was given")]
+    TreeMissing(EvidenceId),
     #[error("invalid claim: {0}")]
     InvalidClaim(String),
 }
@@ -1328,9 +1333,194 @@ impl Checker<'_> for NamesEndpointChecker {
     }
 }
 
+/// One request about a `sent_from` claim's endpoint, as a session recorded it.
+pub struct Request<'e> {
+    pub session: &'e Session,
+    pub sent: &'e Sent,
+}
+
+/// Checks a `sent_from` claim on the stacks sessions recorded for its endpoint's requests.
+pub struct SentFromChecker<'e> {
+    /// The scripts' sources given with the claim, by id.
+    pub sources: BTreeMap<EvidenceId, &'e str>,
+    /// The tree recovered from each script given with the claim, by the script's id.
+    pub trees: BTreeMap<EvidenceId, SourceTree>,
+}
+
+/// Calls of a refuted request's stack the counterexample shows, innermost first.
+const INNERMOST: usize = 3;
+/// Characters of a call's script address and of its function's name that it shows.
+const SHOWN_ADDRESS: usize = 80;
+const SHOWN_FUNCTION: usize = 40;
+
+/// Where each call the claim is about was placed, by its script and position.
+type Placed<'e> = BTreeMap<(&'e EvidenceId, u32, u32), Place<'e>>;
+
+/// Whether a call is in the claim's script.
+fn in_script(claim: &SentFrom, frame: &Frame) -> bool {
+    frame.script.as_str().split(['?', '#']).next() == Some(claim.script.as_str())
+}
+
+/// Whether a call is in the claim's script and, where it names one, its function.
+fn in_function(claim: &SentFrom, frame: &Frame) -> bool {
+    in_script(claim, frame) && (claim.function.as_ref()).is_none_or(|name| frame.function == *name)
+}
+
+impl SentFromChecker<'_> {
+    /// Places once each call in the script of a claim that names a module, by the script
+    /// the session parsed from its address. A call that needs a source or a tree that
+    /// was not given makes the claim uncheckable, not refuted.
+    fn place<'a>(
+        &'a self,
+        claim: &SentFrom,
+        evidence: &'a [Item<Request<'a>>],
+    ) -> Result<Placed<'a>, CheckError> {
+        let mut placed = Placed::new();
+        if claim.module.is_none() {
+            return Ok(placed);
+        }
+        for request in evidence.iter().map(|item| &item.data) {
+            for frame in request.sent.stack.iter().filter(|f| in_script(claim, f)) {
+                let [script] = request.session.sources_at(&frame.script)[..] else {
+                    continue;
+                };
+                let key = (script, frame.line.get(), frame.column.get());
+                if placed.contains_key(&key) {
+                    continue;
+                }
+                let source = |id: &EvidenceId| self.sources.get(id).copied();
+                let place = request
+                    .session
+                    .place(frame, source, |id| self.trees.get(id));
+                match place {
+                    Place::NoSource(script) => {
+                        return Err(CheckError::ScriptMissing(script.clone()));
+                    }
+                    Place::NoTree(script, _) => {
+                        return Err(CheckError::TreeMissing(script.clone()));
+                    }
+                    place => placed.insert(key, place),
+                };
+            }
+        }
+        Ok(placed)
+    }
+}
+
+/// Where a call was placed, if it was: only a call whose address names one script is.
+fn placed_at<'p>(
+    frame: &Frame,
+    request: &Request<'p>,
+    placed: &'p Placed<'p>,
+) -> Option<&'p Place<'p>> {
+    let [script] = request.session.sources_at(&frame.script)[..] else {
+        return None;
+    };
+    placed.get(&(script, frame.line.get(), frame.column.get()))
+}
+
+/// A call as a counterexample shows it: its function, where it is, and its module once placed.
+fn call(frame: &Frame, request: &Request<'_>, placed: &Placed<'_>) -> String {
+    let address = frame
+        .script
+        .as_str()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    let address =
+        (address.char_indices().nth(SHOWN_ADDRESS)).map_or(address, |(at, _)| &address[..at]);
+    let function = match frame.function.as_str() {
+        "" => "(top level)".to_owned(),
+        name => {
+            let name = name.chars().take(SHOWN_FUNCTION);
+            let name: String = name.map(|c| if c.is_control() { ' ' } else { c }).collect();
+            format!("`{name}`")
+        }
+    };
+    let module = match placed_at(frame, request, placed) {
+        Some(Place::Module(_, _, path)) => format!(" in {}", path.as_str()),
+        Some(Place::NoModule(..)) => " in no module".to_owned(),
+        _ => String::new(),
+    };
+    let (line, column) = (frame.line, frame.column);
+    format!("{function} at {address}:{line}:{column}{module}")
+}
+
+/// What one request shows about a `sent_from` claim.
+fn sent_reading(claim: &SentFrom, request: &Request<'_>, placed: &Placed<'_>) -> Reading {
+    let stack = &request.sent.stack;
+    if stack.is_empty() {
+        return Reading::Missing(
+            "the browser sent it for the page itself, as it sends the page, a tag in it or a redirect: no call is on its stack".into(),
+        );
+    }
+    let mut unclear = None;
+    for frame in stack.iter().filter(|f| in_function(claim, f)) {
+        let Some(module) = &claim.module else {
+            return Reading::Found;
+        };
+        match placed_at(frame, request, placed) {
+            Some(Place::Module(_, _, path)) if path.as_str() == module => return Reading::Found,
+            Some(Place::Module(..) | Place::NoModule(..)) => {}
+            _ => {
+                unclear.get_or_insert(frame);
+            }
+        }
+    }
+    if let Some(frame) = unclear {
+        return Reading::Unclear(format!(
+            "the call {} could not be placed in a module: its script is not the one the session parsed from that address, or the position is not in it",
+            call(frame, request, placed)
+        ));
+    }
+    let innermost: Vec<String> = (stack.iter().take(INNERMOST))
+        .map(|frame| call(frame, request, placed))
+        .collect();
+    let more = match stack.len().saturating_sub(INNERMOST) {
+        0 => String::new(),
+        n => format!(" and {n} further out"),
+    };
+    Reading::Missing(format!(
+        "no call on its stack is where the claim says; innermost: {}{more}",
+        innermost.join(", ")
+    ))
+}
+
+impl<'e> Checker<'e> for SentFromChecker<'e> {
+    const ID: &'static str = "sent_from";
+    const VERSION: u32 = 1;
+    type Claim = SentFrom;
+    type Evidence = Request<'e>;
+
+    fn check(
+        &self,
+        claim: &SentFrom,
+        evidence: &[Item<Request<'e>>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        let placed = self.place(claim, evidence)?;
+        let verdict = replay(evidence, deadline, |request| {
+            match sent_reading(claim, request, &placed) {
+                Reading::Missing(detail) => Err(detail),
+                Reading::Found | Reading::Unclear(_) => Ok(()),
+            }
+        });
+        let unclear = |request: &Request<'_>| match sent_reading(claim, request, &placed) {
+            Reading::Unclear(reason) => Some(reason),
+            _ => None,
+        };
+        if matches!(verdict, Verdict::Held { .. })
+            && let Some(reason) = evidence.iter().find_map(|it| unclear(&it.data))
+        {
+            return Ok(Verdict::Inconclusive { reason });
+        }
+        Ok(verdict)
+    }
+}
+
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 16] = [
+pub const CHECKERS: [(&str, u32); 17] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1347,6 +1537,7 @@ pub const CHECKERS: [(&str, u32); 16] = [
     (SchemaChecker::ID, SchemaChecker::VERSION),
     (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
     (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
+    (SentFromChecker::ID, SentFromChecker::VERSION),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1358,6 +1549,7 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::CallEdge(_) => (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
         ClaimKind::UsesTechnology(_) => (TechnologyChecker::ID, TechnologyChecker::VERSION),
         ClaimKind::NamesEndpoint(_) => (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
+        ClaimKind::SentFrom(_) => (SentFromChecker::ID, SentFromChecker::VERSION),
         ClaimKind::ResponseHeader(_) => (ResponseHeaderChecker::ID, ResponseHeaderChecker::VERSION),
         ClaimKind::StringTable(_) => (StringTableChecker::ID, StringTableChecker::VERSION),
         ClaimKind::TaggedRecords(_) => (TaggedRecordsChecker::ID, TaggedRecordsChecker::VERSION),
@@ -1442,6 +1634,7 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
         ClaimKind::RequestSignature(c) => Some((&c.endpoint, Scope::Accepted)),
         ClaimKind::ResponseSchema(c) => Some((&c.endpoint, Scope::Status(c.status))),
         ClaimKind::ResponseHeader(c) => Some((&c.endpoint, Scope::Status(c.status))),
+        ClaimKind::SentFrom(c) => Some((&c.endpoint, Scope::Any)),
         ClaimKind::MemoryLayout(_)
         | ClaimKind::RecordArray(_)
         | ClaimKind::FieldRelation(_)
@@ -1529,6 +1722,93 @@ fn exchanges(
         Some((item, what)) => Err(CheckError::NotApplicable(item.id.clone(), what)),
         None => Ok(items),
     }
+}
+
+/// What a `sent_from` claim is checked on, read: the sessions given, and the scripts'
+/// sources and the trees recovered from them, for the module the claim may name.
+struct Given<'e> {
+    sessions: Vec<(EvidenceId, Session)>,
+    checker: SentFromChecker<'e>,
+}
+
+impl<'e> Given<'e> {
+    /// Every session, script and tree in `evidence`. Captures are read by [`captures_of`].
+    fn read(evidence: &[Raw<'e>]) -> Result<Self, CheckError> {
+        let mut given = Self {
+            sessions: Vec::new(),
+            checker: SentFromChecker {
+                sources: BTreeMap::new(),
+                trees: BTreeMap::new(),
+            },
+        };
+        for (id, kind, bytes) in evidence {
+            let malformed = |why| CheckError::Malformed(id.clone(), why);
+            match kind {
+                EvidenceKind::Session => given
+                    .sessions
+                    .push((id.clone(), Session::read(bytes).map_err(malformed)?)),
+                EvidenceKind::Artifact => {
+                    let text = std::str::from_utf8(bytes).map_err(|e| malformed(e.to_string()))?;
+                    given.checker.sources.insert(id.clone(), text);
+                }
+                EvidenceKind::SourceTree => {
+                    let tree = SourceTree::read(bytes).map_err(malformed)?;
+                    given.checker.trees.insert(tree.script().clone(), tree);
+                }
+                EvidenceKind::HttpExchange => {}
+                other => return Err(CheckError::WrongEvidence(*other)),
+            }
+        }
+        Ok(given)
+    }
+
+    /// Each request a given session recorded of the captures given, each capture the
+    /// size it is stored at. A capture no given session recorded is refused, and so is
+    /// a session that recorded none of them: neither says what sent a request.
+    fn requests(
+        &self,
+        captures: &[Item<HttpExchange>],
+    ) -> Result<Vec<Item<Request<'_>>>, CheckError> {
+        let sizes: BTreeMap<&EvidenceId, usize> =
+            captures.iter().map(|c| (&c.id, c.size)).collect();
+        let mut requests = Vec::new();
+        let mut recorded = BTreeSet::new();
+        for (id, session) in &self.sessions {
+            let before = requests.len();
+            for sent in session.exchanges() {
+                if let Some(&size) = sizes.get(&sent.exchange) {
+                    recorded.insert(&sent.exchange);
+                    let data = Request { session, sent };
+                    requests.push(Item {
+                        id: sent.exchange.clone(),
+                        size,
+                        data,
+                    });
+                }
+            }
+            if requests.len() == before {
+                let what = "a session that recorded none of the captures given with it".into();
+                return Err(CheckError::NotApplicable(id.clone(), what));
+            }
+        }
+        if let Some(capture) = captures.iter().find(|c| !recorded.contains(&c.id)) {
+            let what = "a capture that no session given with it recorded".into();
+            return Err(CheckError::NotApplicable(capture.id.clone(), what));
+        }
+        Ok(requests)
+    }
+}
+
+/// The HTTP exchanges among `evidence`, each one the claim is about.
+fn captures_of(
+    evidence: &[Raw<'_>],
+    claim: &ClaimKind,
+) -> Result<Vec<Item<HttpExchange>>, CheckError> {
+    let captures: Vec<Raw<'_>> = (evidence.iter())
+        .filter(|(_, kind, _)| *kind == EvidenceKind::HttpExchange)
+        .cloned()
+        .collect();
+    exchanges(&captures, claim)
 }
 
 /// The parts of a HAR file that become evidence. Everything else in the file is ignored.
@@ -1870,6 +2150,11 @@ pub fn check_claim(
                 CodeFacts::read,
             );
             run(&NamesEndpointChecker { loaded }, id, c, facts, limit)
+        }
+        ClaimKind::SentFrom(c) => {
+            let given = Given::read(evidence)?;
+            let requests = given.requests(&captures_of(evidence, claim)?);
+            run(&given.checker, id, c, requests, limit)
         }
         ClaimKind::ResponseHeader(c) => run(
             &ResponseHeaderChecker,
@@ -3379,6 +3664,206 @@ mod tests {
             EvidenceId::of(b"the bundle"),
             calls,
         )
+    }
+
+    /// A script whose two functions are a module each, with the call of the second on a
+    /// line of its own that is in no module.
+    const APP: &str =
+        "function get(e){return fetch(\"/api/cart/\"+e)}function show(){get(1)}\nshow();";
+    const APP_JS: &str = "https://shop.example/app.js";
+
+    /// Calls in `app.js`, each `(line, column, function)`, innermost first.
+    type Calls<'a> = &'a [(u32, u32, &'a str)];
+
+    /// A capture file of GET requests, each sent by its calls, read as the ledger reads one.
+    fn recorded(requests: &[(&str, Calls<'_>)]) -> Result<ledger_core::session::Captured, String> {
+        let app = format!("{APP_JS}?v=1");
+        let mut lines = vec![
+            serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}),
+        ];
+        for (at, (url, stack)) in (0_u64..).zip(requests) {
+            let stack: Vec<_> = (stack.iter())
+                .map(|(line, column, function)| serde_json::json!({"script": app, "line": line, "column": column, "function": function}))
+                .collect();
+            lines.push(serde_json::json!({"exchange": {"at": at, "page": "https://shop.example/", "stack": stack, "exchange": {"request": {"method": "GET", "url": url}, "response": {"status": 200}}}}));
+        }
+        lines.push(serde_json::json!({"script": {"address": app, "source": APP}}));
+        let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        Session::from_capture(file.join("\n").as_bytes())
+    }
+
+    /// The tree recovered from [`APP`]: each function a module.
+    fn app_tree() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        use ledger_core::source_tree::{Module, ModulePath, Split};
+        let module = |range: std::ops::Range<u64>| Module {
+            source: EvidenceId::of(b"m"),
+            ranges: vec![range],
+        };
+        let modules = BTreeMap::from([
+            (ModulePath::new("src/cart.js")?, module(0..45)),
+            (ModulePath::new("src/show.js")?, module(45..68)),
+        ]);
+        let tool = ledger_core::ToolRef {
+            id: "wakaru".into(),
+            version: "1.17.0".into(),
+        };
+        let script = EvidenceId::of(APP.as_bytes());
+        let tree = SourceTree::new(tool, script, "webpack5".into(), Split::Structural, modules)?;
+        Ok(serde_json::to_vec(&tree)?)
+    }
+
+    /// A session and its requests to the cart, then `extra`.
+    fn given<'a>(captured: &'a ledger_core::session::Captured, extra: &[Raw<'a>]) -> Vec<Raw<'a>> {
+        let record = &captured.record;
+        let mut raw = vec![(EvidenceId::of(record), EvidenceKind::Session, &record[..])];
+        let cart = (captured.exchanges.iter())
+            .filter(|e| !String::from_utf8_lossy(e).contains("/api/other"));
+        raw.extend(cart.map(|e| (EvidenceId::of(e), EvidenceKind::HttpExchange, &e[..])));
+        raw.extend_from_slice(extra);
+        raw
+    }
+
+    /// How a `sent_from` claim on the cart fares on `raw`, each capture and the script
+    /// called by what `named` calls them.
+    fn sent_from_outcome(
+        (module, function, script): (Option<&str>, Option<&str>, &str),
+        raw: &[Raw<'_>],
+        named: &BTreeMap<EvidenceId, String>,
+    ) -> String {
+        let claim = ClaimKind::SentFrom(SentFrom {
+            endpoint: "GET shop.example/api/cart/{id}".into(),
+            script: script.into(),
+            module: module.map(Into::into),
+            function: function.map(Into::into),
+        });
+        let name = |id: &EvidenceId| named.get(id).cloned().unwrap_or_default();
+        match check_claim(&ClaimId::of(b"c"), &claim, raw, Duration::from_secs(5)) {
+            Ok(Verdict::Held { runs }) => format!("held on {runs}"),
+            Ok(Verdict::Refuted { counterexample: c }) => {
+                format!("refuted by {}: {}", name(&c.evidence), c.detail)
+            }
+            Ok(Verdict::Inconclusive { reason }) => format!("inconclusive: {reason}"),
+            Err(CheckError::ScriptMissing(id)) => format!("no source given of {}", name(&id)),
+            Err(CheckError::TreeMissing(id)) => format!("no tree given of {}", name(&id)),
+            Err(CheckError::NotApplicable(id, what)) => {
+                format!("not applicable, {}: {what}", name(&id))
+            }
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    /// Each capture of `captured` by the path it asked for, each session as "the
+    /// session", and the script as `app.js`.
+    fn names(
+        captured: &[&ledger_core::session::Captured],
+    ) -> Result<BTreeMap<EvidenceId, String>, serde_json::Error> {
+        let mut named = BTreeMap::from([(EvidenceId::of(APP.as_bytes()), "app.js".to_owned())]);
+        for captured in captured {
+            named.insert(EvidenceId::of(&captured.record), "the session".into());
+            for bytes in &captured.exchanges {
+                let exchange: HttpExchange = serde_json::from_slice(bytes)?;
+                let (_, path) = ledger_core::url_host_and_path(&exchange.request.url);
+                named.insert(EvidenceId::of(bytes), path.to_owned());
+            }
+        }
+        Ok(named)
+    }
+
+    /// Two requests to the cart sent by `get`, called by `show`, called at the top level.
+    const CART_CALLS: Calls<'static> = &[(1, 24, "get"), (1, 62, "show"), (2, 1, "")];
+
+    #[test]
+    fn a_sent_from_claim_holds_when_every_recorded_request_has_a_call_in_its_script()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shop = recorded(&[
+            ("https://shop.example/api/cart/1?token=s3cret", CART_CALLS),
+            ("https://shop.example/api/cart/2", CART_CALLS),
+        ])?;
+        let page = recorded(&[("https://shop.example/api/cart/3", &[])])?;
+        let past = recorded(&[("https://shop.example/api/cart/4", &[(9, 1, "get")])])?;
+        let tree = app_tree()?;
+        let source: Raw<'_> = (
+            EvidenceId::of(APP.as_bytes()),
+            EvidenceKind::Artifact,
+            APP.as_bytes(),
+        );
+        let recovered: Raw<'_> = (EvidenceId::of(&tree), EvidenceKind::SourceTree, &tree[..]);
+        let both = [source.clone(), recovered.clone()];
+        let named = names(&[&shop, &page, &past])?;
+        let outcome = |claim, raw: &[Raw<'_>]| sent_from_outcome(claim, raw, &named);
+        let all = given(&shop, &both);
+        let (cart, at) = (Some("src/cart.js"), |f: &str| format!("`{f}` at {APP_JS}"));
+        let innermost = |modules: [&str; 3]| {
+            let [inner, middle, outer] = modules;
+            format!(
+                "refuted by /api/cart/2: no call on its stack is where the claim says; innermost: {}:1:24{inner}, {}:1:62{middle}, (top level) at {APP_JS}:2:1{outer} (2 of 2 captures disagree; this is the smallest)",
+                at("get"),
+                at("show")
+            )
+        };
+        let placed = innermost([" in src/cart.js", " in src/show.js", " in no module"]);
+        let found = [
+            (outcome((None, None, APP_JS), &all), "held on 2".to_owned()),
+            (outcome((cart, None, APP_JS), &all), "held on 2".to_owned()),
+            // Any call on the stack counts, not only the innermost.
+            (outcome((Some("src/show.js"), Some("show"), APP_JS), &all), "held on 2".to_owned()),
+            (outcome((None, Some("get"), APP_JS), &all), "held on 2".to_owned()),
+            (outcome((Some("src/money.js"), None, APP_JS), &all), placed.clone()),
+            // The module and the function are of one call.
+            (outcome((cart, Some("show"), APP_JS), &all), placed),
+            (outcome((None, Some("o"), APP_JS), &all), innermost(["", "", ""])),
+            (outcome((None, None, "https://shop.example/vendor.js"), &all), innermost(["", "", ""])),
+            (
+                outcome((cart, None, APP_JS), &given(&page, &both)),
+                "refuted by /api/cart/3: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect: no call is on its stack".to_owned(),
+            ),
+            (
+                outcome((cart, None, APP_JS), &given(&past, &both)),
+                format!("inconclusive: the call {}:9:1 could not be placed in a module: its script is not the one the session parsed from that address, or the position is not in it", at("get")),
+            ),
+            (outcome((cart, None, APP_JS), &given(&shop, &[source])), "no tree given of app.js".to_owned()),
+            (outcome((cart, None, APP_JS), &given(&shop, &[recovered])), "no source given of app.js".to_owned()),
+        ];
+        for (found, expected) in &found {
+            assert_eq!(found, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_that_records_no_stack_cannot_check_a_sent_from_claim()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shop = recorded(&[
+            ("https://shop.example/api/cart/1", CART_CALLS),
+            ("https://shop.example/api/other", &[]),
+        ])?;
+        let named = names(&[&shop])?;
+        let outcome = |raw: &[Raw<'_>]| sent_from_outcome((None, None, APP_JS), raw, &named);
+        let all = given(&shop, &[]);
+        let other = (shop.exchanges.iter())
+            .find(|e| String::from_utf8_lossy(e).contains("/api/other"))
+            .ok_or("no other")?;
+        let mut outside = all.clone();
+        outside.push((
+            EvidenceId::of(other),
+            EvidenceKind::HttpExchange,
+            &other[..],
+        ));
+        let secret = [
+            all[0].clone(),
+            (EvidenceId::of(b"k"), EvidenceKind::Secret, &b"k"[..]),
+        ];
+        let refused = [&outside[..], &all[1..], &all[..1], &secret].map(outcome);
+        assert_eq!(
+            refused,
+            [
+                "not applicable, /api/other: `GET https://shop.example/api/other`",
+                "not applicable, /api/cart/1: a capture that no session given with it recorded",
+                "not applicable, the session: a session that recorded none of the captures given with it",
+                "error: Secret evidence cannot check this claim kind",
+            ]
+        );
+        Ok(())
     }
 
     #[test]

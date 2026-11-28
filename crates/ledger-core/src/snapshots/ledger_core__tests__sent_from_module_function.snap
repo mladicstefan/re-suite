@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "sent(cart, main, Some(\"module-318.js\"), Some(\"o\")).sentence()"
+---
+Every recorded request to `GET api.shop.example/v1/cart/{id}` had a call on its stack in a function the browser named `o`, in module `module-318.js` of the code recovered from `https://shop.example/static/js/main.4f2a.js` (in minified code that name is the minifier's, and it changes between builds).

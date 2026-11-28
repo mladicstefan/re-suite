@@ -97,8 +97,9 @@ still holds on the captures it was checked on.
   old claim still holds on the old build; retract it only as above.
 - `no capture`: the new session did not reach that endpoint. That is not evidence that
   it is gone: the person may not have opened that page. Ask the person.
-- A held claim about other evidence, such as `uses_technology`, `names_endpoint` or a
-  `message_schema` on a socket's messages, is counted and not rerun. Propose it again
+- A held claim about other evidence, such as `uses_technology`, `names_endpoint`, a
+  `message_schema` on a socket's messages or a `sent_from` on the calls that sent a
+  request, is counted and not rerun. Propose it again
   with `all_captures=true` or on the new session's evidence if it matters; a
   `message_schema` proposed so is checked on the sockets of both sessions.
 

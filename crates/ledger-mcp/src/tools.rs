@@ -163,7 +163,19 @@ impl From<CheckError> for Rejection {
                 "evidence_not_applicable",
                 id,
                 format!("It is {what}, which the claim says nothing about."),
-                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, or code facts with the session that loaded their script.",
+                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, code facts with the session that loaded their script, or sessions with the captures they recorded.",
+            ),
+            CheckError::ScriptMissing(id) => reject(
+                "script_missing",
+                id,
+                "The claim names a module, and placing a call in one needs the source of this script, which was not given.",
+                "The claim is filed but unchecked. Propose it again with all_captures=true, which gives each script and its tree.",
+            ),
+            CheckError::TreeMissing(id) => reject(
+                "tree_missing",
+                id,
+                "The claim names a module, and no source tree recovered from this script was given.",
+                "The claim is filed but unchecked. Recover one with add_evidence kind=source_tree tool=wakaru inputs=[\"<this script's id>\"], then propose it again with all_captures=true.",
             ),
             CheckError::TooLarge(id, size, max) => reject(
                 "evidence_too_large",
@@ -505,11 +517,55 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         })?);
     }
     let found = about.len();
+    if let ClaimKind::SentFrom(sent) = &claim.kind {
+        about = sent_from_evidence(store, &store.snapshot().ledger, sent, about);
+    }
+    let recorded = about.len();
     let mut out = propose(store, claim, &about)?;
     if found == 0 {
         out.push_str("\nno capture in this ledger is about this claim");
+    } else if recorded == 0 {
+        out.push_str("\nno session in this ledger recorded what sent the captures this claim is about: add the session they were captured in with add_evidence kind=session");
     }
     Ok(out)
+}
+
+/// What a `sent_from` claim is checked on, from the `captures` it is about: each session
+/// that recorded one of them, and those of them it recorded; for a claim that names a
+/// module, also the source of every script those sessions parsed from the claim's
+/// address, and the tree recovered from each. Empty when no session recorded any.
+fn sent_from_evidence(
+    store: &Store,
+    ledger: &Ledger,
+    claim: &ledger_core::SentFrom,
+    captures: Vec<String>,
+) -> Vec<String> {
+    let captures: BTreeSet<String> = captures.into_iter().collect();
+    let trees = recovered(ledger);
+    let mut evidence = BTreeSet::new();
+    for id in ledger.evidence_of(EvidenceKind::Session) {
+        // A session that does not read records nothing.
+        let Ok(record) = session(store, id) else {
+            continue;
+        };
+        let sent = record.exchanges().iter().map(|sent| sent.exchange.as_str());
+        let recorded: Vec<&str> = sent.filter(|e| captures.contains(*e)).collect();
+        if recorded.is_empty() {
+            continue;
+        }
+        evidence.insert(id.to_string());
+        evidence.extend(recorded.into_iter().map(str::to_owned));
+        if claim.module.is_none() {
+            continue;
+        }
+        let there =
+            |s: &&Script| s.address.as_str().split(['?', '#']).next() == Some(&*claim.script);
+        for script in record.scripts().iter().filter(there) {
+            evidence.insert(script.source.to_string());
+            evidence.extend(trees.get(&script.source).map(ToString::to_string));
+        }
+    }
+    evidence.into_iter().collect()
 }
 
 /// The ids of the indexed captures of `endpoint` that `keep` keeps, in id order. The
@@ -1050,8 +1106,10 @@ fn rerun_rows(
     let (mut counts, mut other) = ([0_usize; 5], 0);
     for replayed in rerun(ledger, &build, CHECK_LIMIT) {
         // A claim about snapshots, binaries, technologies, code or socket messages has no
-        // exchange to replay.
-        if endpoint_of(&replayed.claim.kind).is_none() {
+        // exchange to replay. A `sent_from` claim has, but is about the stacks a session
+        // recorded, which a build of exchanges does not hold.
+        let stacks = matches!(replayed.claim.kind, ClaimKind::SentFrom(_));
+        if stacks || endpoint_of(&replayed.claim.kind).is_none() {
             other += 1;
             continue;
         }
@@ -1096,7 +1154,7 @@ fn rerun_rows(
     if other > 0 {
         let _ = write!(
             line,
-            "; not rerun: {other} held claims about other evidence (snapshots, code, technologies, socket messages)"
+            "; not rerun: {other} held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)"
         );
     }
     line.push('\n');
@@ -1656,7 +1714,7 @@ fn trace(
         (None, _) => out.push_str("nothing\n"),
         _ => out.push_str("end\n"),
     }
-    out.push_str("next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown");
+    out.push_str("next: read the module of the innermost call that is the site's own code, not a library's, then propose sent_from with that script and module and all_captures=true; a call in no module is in the script, at the text shown");
     Ok(stamp(snapshot, &out))
 }
 
@@ -3255,6 +3313,106 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_from_claim_on_all_captures_reads_the_sessions_scripts_and_trees() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (app, vendor) = (
+            "https://shop.example/app.js?v=1",
+            "https://shop.example/vendor.js",
+        );
+        let calls = [(app, 1, 24, "get"), (app, 1, 62, "show"), (app, 2, 1, "")];
+        let store = with_session(
+            dir.path(),
+            &[
+                sent(10, "https://shop.example/api/cart/1", &calls),
+                sent(20, "https://shop.example/api/cart/2", &calls),
+                sent(
+                    30,
+                    "https://shop.example/api/order",
+                    &[(vendor, 1, 3, "post")],
+                ),
+                rmcp::serde_json::json!({"script": {"address": app, "source": APP}}),
+                rmcp::serde_json::json!({"script": {"address": vendor, "source": "a.post(\"/api/order\")"}}),
+            ],
+        )?;
+        let script = EvidenceId::of(APP.as_bytes());
+        let tree = recovered_by_hand(
+            &store,
+            &script,
+            &[
+                ("src/cart.js", "get", 0..45),
+                ("src/show.js", "show", 45..68),
+            ],
+        )?;
+        let lone = br#"{"request": {"method": "GET", "url": "https://shop.example/api/lone"}, "response": {"status": 200}}"#;
+        store.add_evidence(EvidenceKind::HttpExchange, lone)?;
+        let claim = |endpoint: &str, script: &str, module: Option<&str>| Claim {
+            kind: ClaimKind::SentFrom(ledger_core::SentFrom {
+                endpoint: endpoint.into(),
+                script: script.into(),
+                module: module.map(Into::into),
+                function: None,
+            }),
+            premises: BTreeSet::new(),
+        };
+        let on_all = |endpoint: &str, script: &str, module: Option<&str>| {
+            propose_on_all(&store, claim(endpoint, script, module))
+        };
+        let (cart, app) = (
+            "GET shop.example/api/cart/{id}",
+            "https://shop.example/app.js",
+        );
+        let held = on_all(cart, app, Some("src/cart.js")).map_err(|r| r.to_string())?;
+        assert_eq!(held_on(&store, &held), Some(2), "{held}");
+        // The check read the session, both captures, the script and its tree.
+        let ledger = &store.snapshot().ledger;
+        let id = ledger
+            .claims_starting(id_in(&held))
+            .next()
+            .ok_or("no claim")?;
+        let read: BTreeSet<EvidenceKind> = (ledger.evidence_read(id))
+            .filter_map(|e| ledger.evidence_kind(e))
+            .collect();
+        assert_eq!(
+            read,
+            BTreeSet::from([
+                EvidenceKind::HttpExchange,
+                EvidenceKind::Artifact,
+                EvidenceKind::Session,
+                EvidenceKind::SourceTree
+            ])
+        );
+        assert!(ledger.evidence_read(id).any(|e| *e == tree));
+        let refuted = on_all(cart, app, Some("src/money.js")).map_err(|r| r.to_string())?;
+        assert!(
+            refuted.contains("\nrefuted by ") && refuted.contains(": no call on its stack is where the claim says; innermost: `get` at https://shop.example/app.js:1:24 in src/cart.js"),
+            "{refuted}"
+        );
+        let order = "GET shop.example/api/order";
+        let no_tree = rejected(on_all(
+            order,
+            "https://shop.example/vendor.js",
+            Some("a.js"),
+        ));
+        assert!(no_tree.starts_with("tree_missing ["), "{no_tree}");
+        let by_page =
+            on_all(order, "https://shop.example/vendor.js", None).map_err(|r| r.to_string())?;
+        assert_eq!(held_on(&store, &by_page), Some(1), "{by_page}");
+        let lone = on_all("GET shop.example/api/lone", app, None).map_err(|r| r.to_string())?;
+        assert!(
+            lone.ends_with("\nno session in this ledger recorded what sent the captures this claim is about: add the session they were captured in with add_evidence kind=session"),
+            "{lone}"
+        );
+        // A claim that holds on an endpoint's requests covers it.
+        let uncovered =
+            ask(&store, About::Uncovered, None, None, None).map_err(|r| r.to_string())?;
+        assert!(
+            uncovered.contains("\ncovered    GET shop.example/api/cart/{id}  2 captures"),
+            "{uncovered}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn traced_stacks_are_paged_by_their_first_request() -> TestResult {
         let dir = tempfile::tempdir()?;
         let vendor = "https://shop.example/vendor.js";
@@ -4372,7 +4530,7 @@ mod tests {
         let reply =
             ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
         for line in [
-            "\nclaims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages)\n",
+            "\nclaims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)\n",
             "\nsockets: 1 only in the older, 1 only in the newer, 1 in both\n",
             "\nsocket     only in the older  wss://chat.example/presence\n",
             "\nsocket     only in the newer  wss://chat.example/typing\n",
@@ -4523,6 +4681,53 @@ mod tests {
             "{reply}"
         );
         insta::assert_snapshot!("rerun", reply);
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_sent_from_claim_is_not_rerun_on_the_newer_session() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let import = |name: &str, text: &str| -> Result<EvidenceId, Box<dyn std::error::Error>> {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            Ok(EvidenceId::of(
+                &Session::from_capture(text.as_bytes())?.record,
+            ))
+        };
+        let older = import(
+            "cart.session",
+            include_str!("../tests/fixtures/cart.session"),
+        )?;
+        let claim = Claim {
+            kind: ClaimKind::SentFrom(ledger_core::SentFrom {
+                endpoint: "GET api.shop.example/v1/cart/me".into(),
+                script: "https://shop.example/static/js/main.js".into(),
+                module: None,
+                function: Some("o".into()),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let held = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+        assert!(held.contains("\nheld "), "{held}");
+        let newer = import(
+            "cart.v2.session",
+            include_str!("../tests/fixtures/cart.v2.session"),
+        )?;
+        let subject = format!("{older} {newer}");
+        let reply =
+            ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
+        // A build of exchanges holds no stacks: the claim is neither refuted nor without a capture.
+        assert!(
+            reply.contains("claims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)\n"),
+            "{reply}"
+        );
+        assert!(
+            !reply.contains(&format!("claim {}", id_in(&held))),
+            "{reply}"
+        );
         Ok(())
     }
 

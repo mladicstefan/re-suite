@@ -16,7 +16,7 @@ stack 2: 1 request, first request 4 of session 611d109cd487
   get  https://shop.example/app.js:9:1  this line and column are not in script 0dec331f5566
   get  https://shop.example/app.js:1:4294967295  this line and column are not in script 0dec331f5566
 end
-next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+next: read the module of the innermost call that is the site's own code, not a library's, then propose sent_from with that script and module and all_captures=true; a call in no module is in the script, at the text shown
 
 ask about=trace subject=GET shop.example/
 seq 12
@@ -24,7 +24,7 @@ trace of `GET shop.example/`: 1 request with 1 stack
 stack 1: 1 request, first request 1 of session 611d109cd487
   no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect
 end
-next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+next: read the module of the innermost call that is the site's own code, not a library's, then propose sent_from with that script and module and all_captures=true; a call in no module is in the script, at the text shown
 
 ask about=trace subject=<the page's capture>
 seq 12
@@ -32,7 +32,7 @@ trace of capture e5ac218a6d3b: 1 request with 1 stack
 stack 1: 1 request, first request 1 of session 611d109cd487
   no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect
 end
-next: read the module of the innermost call that is the site's own code, not a library's; a call in no module is in the script, at the text shown
+next: read the module of the innermost call that is the site's own code, not a library's, then propose sent_from with that script and module and all_captures=true; a call in no module is in the script, at the text shown
 
 ask about=trace subject=25d78e4f6ca7
 evidence_not_a_capture [25d78e4f6ca7]: about=trace with an id traces one captured exchange, and this is not one. Next: Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.

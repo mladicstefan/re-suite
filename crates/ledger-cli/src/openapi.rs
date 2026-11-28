@@ -20,6 +20,7 @@ enum Left {
     MediaType,
     Body,
     Signature,
+    Code,
     Method,
     Template,
     Host,
@@ -42,6 +43,7 @@ impl Left {
                 "its endpoint names a body field, and OpenAPI can make only a request body depend on one"
             }
             Self::Signature => "a request signature is nothing OpenAPI states",
+            Self::Code => "which code sends the requests is nothing OpenAPI states",
             Self::Method => "OpenAPI 3.1 has no operation for its method",
             Self::Template => "its path is no OpenAPI path template",
             Self::Host => {
@@ -184,6 +186,7 @@ fn place(kind: &ClaimKind, mark: Value) -> Result<Placed, Left> {
             }
         }
         ClaimKind::RequestSignature(_) => return Err(Left::Signature),
+        ClaimKind::SentFrom(_) => return Err(Left::Code),
         _ => return Err(Left::Template),
     };
     Ok(Placed {
@@ -459,8 +462,8 @@ mod tests {
     use super::*;
     use ledger_core::{
         Claim, Counterexample, Event, EvidenceId, EvidenceKind, RequestBodySchema, RequestHeader,
-        RequestSignature, ResponseHeader, ResponseSchema, SigAlgorithm, SigEncoding, StatusSet,
-        admit,
+        RequestSignature, ResponseHeader, ResponseSchema, SentFrom, SigAlgorithm, SigEncoding,
+        StatusSet, admit,
     };
     use std::num::NonZeroU64;
 
@@ -583,6 +586,15 @@ mod tests {
                 }),
                 Fate::Held(3),
             ),
+            (
+                ClaimKind::SentFrom(SentFrom {
+                    endpoint: users.into(),
+                    script: "https://shop.example/static/js/main.js".into(),
+                    module: Some("module-318.js".into()),
+                    function: None,
+                }),
+                Fate::Held(3),
+            ),
             (statuses(users, &[200]), Fate::Refuted),
             (
                 response(users, 404, json!({"required": ["error"]})),
@@ -658,7 +670,7 @@ mod tests {
         insta::assert_snapshot!("openapi", text);
         assert_eq!(
             (export.operations, export.statements, export.left_out),
-            (3, 8, 10)
+            (3, 8, 11)
         );
         // A claim that does not hold is never a statement: its id is nowhere in the document.
         let ids: Vec<ClaimId> = ledger.claims().map(|(id, _)| id.clone()).collect();

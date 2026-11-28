@@ -71,6 +71,8 @@ impl Build {
                     .map(|(id, bytes)| (id.clone(), EvidenceKind::MemorySnapshot, &bytes[..]))
                     .collect()
             }
+            // A HAR file records no stacks, so nothing in it says what sent a request.
+            ClaimKind::SentFrom(_) => Vec::new(),
             _ => {
                 // The request line rules most captures out, with the endpoint read once;
                 // `is_about` decides the rest.
@@ -114,6 +116,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::ResponseHeader(c) => &c.endpoint,
         ClaimKind::StatusSet(c) => &c.endpoint,
         ClaimKind::MessageSchema(c) => &c.endpoint,
+        ClaimKind::SentFrom(c) => &c.endpoint,
     }
 }
 
@@ -422,6 +425,13 @@ mod tests {
         )?;
         let save = file(&mut ledger, header("JSAV"), true)?;
         let unchecked = file(&mut ledger, header("NOPE"), false)?;
+        let sent_from = ledger_core::SentFrom {
+            endpoint: "GET /profile/{id}".into(),
+            script: "https://game.example/assets/app.js".into(),
+            module: None,
+            function: None,
+        };
+        let sent = file(&mut ledger, ClaimKind::SentFrom(sent_from), true)?;
 
         let mut build = Build::default();
         let ranked = exchange(
@@ -471,6 +481,8 @@ mod tests {
         assert_eq!(outcome(&shop), Some(Outcome::NoEvidence));
         assert_eq!(outcome(&save), Some(Outcome::Holds { runs: 1 }));
         assert_eq!(outcome(&unchecked), None, "only held claims are rerun");
+        // A HAR file records no stacks, so nothing in it says what sent a request.
+        assert_eq!(outcome(&sent), Some(Outcome::NoEvidence));
         Ok(())
     }
 

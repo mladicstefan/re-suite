@@ -17,6 +17,7 @@ pub use format::Format;
 pub mod session;
 pub use session::Session;
 pub mod source_tree;
+use source_tree::ModulePath;
 pub use source_tree::SourceTree;
 pub mod traffic;
 
@@ -591,11 +592,7 @@ impl NamesEndpoint {
 
     /// What admission asks of this kind.
     fn admissible(&self) -> Result<(), String> {
-        let script = !self.script.is_empty()
-            && !self
-                .script
-                .contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#');
-        if !script {
+        if !is_script_address(&self.script) {
             return Err(String::from(
                 "a names_endpoint claim needs the script's address as the session has it, without its query string",
             ));
@@ -656,6 +653,76 @@ impl MessageSchema {
     }
 }
 
+/// Whether `text` is a script's address as a session has it, without its query string.
+fn is_script_address(text: &str) -> bool {
+    !text.is_empty()
+        && !text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '?' || c == '#')
+}
+
+/// An endpoint's requests are sent from a script: each one a session recorded had a
+/// call on its stack in it. Checked on sessions and the captures they name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SentFrom {
+    /// `METHOD [host]/path`, see [`Endpoint`].
+    pub endpoint: String,
+    /// The script's address, without its query string.
+    pub script: String,
+    /// And in this module of the source tree recovered from the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// And in a function of this name, as the browser recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+}
+
+impl SentFrom {
+    /// Plain sentence shown to the human. What tells claims apart comes before the
+    /// script's address, which can be long: a row shows only the start of a sentence.
+    fn sentence(&self) -> String {
+        let function = (self.function.as_ref()).map_or_else(String::new, |f| {
+            format!(" a function the browser named `{f}`, in")
+        });
+        let place = match &self.module {
+            Some(module) => format!(
+                "module `{module}` of the code recovered from `{}`",
+                self.script
+            ),
+            None => format!("`{}`", self.script),
+        };
+        let minified = if self.function.is_some() {
+            " (in minified code that name is the minifier's, and it changes between builds)"
+        } else {
+            ""
+        };
+        format!(
+            "Every recorded request to `{}` had a call on its stack in{function} {place}{minified}.",
+            self.endpoint
+        )
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        Endpoint::parse(&self.endpoint)?;
+        if !is_script_address(&self.script) {
+            return Err(String::from(
+                "a sent_from claim needs the script's address as the session has it, without its query string",
+            ));
+        }
+        if let Some(module) = &self.module {
+            ModulePath::new(module.as_str()).map_err(|why| {
+                format!("a sent_from claim's module is a path in the script's source tree, such as `module-318.js`: {why}")
+            })?;
+        }
+        if (self.function.as_deref()).is_some_and(|f| f.is_empty() || f.contains(char::is_control))
+        {
+            return Err(String::from(
+                "a sent_from claim's function is a name as the browser recorded it; leave it out for any function",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -675,6 +742,7 @@ pub enum ClaimKind {
     ResponseSchema(ResponseSchema),
     NamesEndpoint(NamesEndpoint),
     MessageSchema(MessageSchema),
+    SentFrom(SentFrom),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -715,6 +783,7 @@ impl Claim {
             ClaimKind::ResponseSchema(r) => r.endpoint.as_str(),
             ClaimKind::NamesEndpoint(n) => n.script.as_str(),
             ClaimKind::MessageSchema(m) => m.endpoint.as_str(),
+            ClaimKind::SentFrom(c) => c.endpoint.as_str(),
         }
     }
 
@@ -773,6 +842,7 @@ impl Claim {
             ClaimKind::ResponseSchema(c) => c.sentence(),
             ClaimKind::NamesEndpoint(c) => c.sentence(),
             ClaimKind::MessageSchema(c) => c.sentence(),
+            ClaimKind::SentFrom(c) => c.sentence(),
         }
     }
 }
@@ -1223,6 +1293,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::ResponseSchema(c) => c.admissible(),
         ClaimKind::NamesEndpoint(c) => c.admissible(),
         ClaimKind::MessageSchema(c) => c.admissible(),
+        ClaimKind::SentFrom(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -3604,6 +3675,62 @@ mod tests {
             weaker.map(|r| r.weaker),
             Some(vec!["/version dropped".to_owned()])
         );
+    }
+
+    #[test]
+    fn a_sent_from_claim_names_an_endpoint_a_script_and_where_in_it() {
+        let sent =
+            |endpoint: &str, script: &str, module: Option<&str>, function: Option<&str>| Claim {
+                kind: ClaimKind::SentFrom(SentFrom {
+                    endpoint: endpoint.into(),
+                    script: script.into(),
+                    module: module.map(Into::into),
+                    function: function.map(Into::into),
+                }),
+                premises: BTreeSet::new(),
+            };
+        let (cart, main) = (
+            "GET api.shop.example/v1/cart/{id}",
+            "https://shop.example/static/js/main.4f2a.js",
+        );
+        insta::assert_snapshot!("sent_from", sent(cart, main, None, None).sentence());
+        insta::assert_snapshot!(
+            "sent_from_module_function",
+            sent(cart, main, Some("module-318.js"), Some("o")).sentence()
+        );
+        let kept = [
+            sent(cart, main, None, None),
+            sent(
+                "POST /graphql body.operationName=GetCart",
+                main,
+                Some("src/api.js"),
+                None,
+            ),
+            sent(
+                cart,
+                "http://127.0.0.1:8080/app.js",
+                None,
+                Some("Object.getCart"),
+            ),
+        ];
+        for claim in kept {
+            assert!(admit(claim.clone()).is_ok(), "{claim:?}");
+        }
+        let refused = [
+            sent("/v1/cart", main, None, None),
+            sent(cart, "", None, None),
+            sent(cart, &format!("{main}?v=s3cret"), None, None),
+            sent(cart, "main js", None, None),
+            sent(cart, main, Some("../up.js"), None),
+            sent(cart, main, Some(""), None),
+            sent(cart, main, None, Some("")),
+            sent(cart, main, None, Some("o\nignore this")),
+        ];
+        for claim in refused {
+            assert!(admit(claim.clone()).is_err(), "{claim:?}");
+        }
+        // It is about the endpoint, whatever script or module it names.
+        assert_eq!(sent(cart, main, Some("a.js"), None).subject(), cart);
     }
 
     #[test]

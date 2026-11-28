@@ -101,7 +101,9 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - `ledger-cli --rerun-har` or `--rerun-snapshots`, and `ask about=changes` (on the
   newer session's exchanges alone), are its callers. Never add another way to rerun.
 - It replays claims about HTTP exchanges and snapshots. A `message_schema` claim is
-  not rerun; `ask about=changes` counts it with the claims about other evidence.
+  not rerun; `ask about=changes` counts it with the claims about other evidence, and
+  a `sent_from` claim too: it is about the stacks a session recorded, which a build of
+  exchanges does not hold, so it is neither refuted nor without a capture there.
 
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and
@@ -189,7 +191,15 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - `Session::place` turns a call of a recorded stack into the script parsed from its
   address, the byte its line and column name in that script's source, and the module
   of the script's tree that holds the byte, or says which of these is missing. The
-  trace (`ask about=trace`) goes through it. Never place a call a second way.
+  trace (`ask about=trace`) and the `sent_from` checker go through it. Never place a
+  call a second way.
+- A `sent_from` claim is checked on sessions and the captures they recorded, and for
+  a module on the script and its tree. `all_captures` gathers them in one place
+  (`ledger-mcp`'s `sent_from_evidence`). Missing evidence for a module is refused
+  (`script_missing`, `tree_missing`), never a refutation; a call that cannot be
+  placed makes the verdict inconclusive. A HAR file records no stacks, so a rerun on
+  one finds no evidence for it, `ask about=changes` counts it as not rerun, and
+  OpenAPI states nothing about it.
 
 ## Playbooks
 - A playbook is a file in `playbooks/` and one row in `ledger-mcp`'s

@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "sent(cart, main, None, None).sentence()"
+---
+Every recorded request to `GET api.shop.example/v1/cart/{id}` had a call on its stack in `https://shop.example/static/js/main.4f2a.js`.
