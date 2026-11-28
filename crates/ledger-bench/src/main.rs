@@ -12,13 +12,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ledger_checkers::covered;
 use ledger_checkers::rerun::{Build, Outcome, rerun};
+use ledger_checkers::{Raw, check_claim, covered, is_about};
 use ledger_core::changes::{Side, compare};
+use ledger_core::flow::origins;
 use ledger_core::traffic::{Indexed, group};
 use ledger_core::{
-    Body, Claim, ClaimId, ClaimKind, Event, FieldLayout, Header, HttpExchange, HttpRequest,
-    HttpResponse, Ledger, MemoryLayout, Status, StatusSet, Verdict, admit,
+    Body, Claim, ClaimId, ClaimKind, Event, EvidenceId, EvidenceKind, FieldLayout, FlowsFrom,
+    Header, HttpExchange, HttpRequest, HttpResponse, Ledger, MemoryLayout, Session, Status,
+    StatusSet, Verdict, admit,
 };
 use ledger_store::{Store, replay};
 
@@ -295,6 +297,7 @@ fn main() -> Res {
     interactive_rows(&mut report, dir, &ids[..MEDIUM])?;
     uncovered_rows()?;
     changes_rows()?;
+    flow_rows()?;
     clean(dir, created)?;
     if report.broken {
         return Err("a budget is broken".into());
@@ -686,6 +689,121 @@ fn changes_rows() -> Res {
             "comparison {:.1?}, range {:.1?} to {:.1?}; rerun {:.1?}, range {:.1?} to {:.1?}; median of 5; {holds} hold, {failed} fail, {moved} moved, {none} no capture, {unknown} unknown",
             compared.0, compared.1, compared.2, replayed.0, replayed.1, replayed.2
         ),
+    );
+    Ok(())
+}
+
+/// A session of 10,000 exchanges as a capture file: a login, then pages, scripts and API
+/// calls that send its token, with the token rotated every 1,000 exchanges, and last a
+/// request whose query holds a value no earlier exchange has.
+fn login_traffic() -> Res<Vec<u8>> {
+    let header = |name: &str, value: &str| serde_json::json!({"name": name, "value": value});
+    let browser = [
+        header(
+            "user-agent",
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/158.0 Safari/537.36",
+        ),
+        header("accept-language", "en-GB,en;q=0.9"),
+    ];
+    let token = |n: usize| format!("tok-{:04}-0123456789abcdef", n / 1_000);
+    let mut lines = vec![
+        serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["api.example", "site.example", "cdn.example"]}}),
+    ];
+    for n in 0..10_000 {
+        let mut headers = browser.to_vec();
+        let bearer = header("authorization", &format!("Bearer {}", token(n.max(1) - 1)));
+        let (method, url, body) = match n {
+            0 => ("POST", "https://api.example/v1/login".to_owned(), serde_json::json!({"token": token(0), "user": {"id": "u-00000001", "name": "ann"}}).to_string()),
+            9_999 => ("GET", "https://api.example/v1/me?q=never-seen-before".to_owned(), "{}".to_owned()),
+            n if n % 1_000 == 0 => ("POST", "https://api.example/v1/token".to_owned(), serde_json::json!({"token": token(n)}).to_string()),
+            n if n % 3 == 0 => ("GET", format!("https://site.example/page-{n}"), format!("<!doctype html><title>Page {n}</title>{}", "<p>text</p>".repeat(80))),
+            n if n % 3 == 1 => ("GET", format!("https://cdn.example/static/chunk-{n}.js"), String::new()),
+            n => ("GET", format!("https://api.example/v1/item-{n}"), serde_json::json!({"id": n, "name": format!("item number {n}"), "tags": ["a-long-tag", "another-tag"]}).to_string()),
+        };
+        if url.starts_with("https://api.example/v1/") && n > 0 {
+            headers.push(bearer);
+        }
+        lines.push(serde_json::json!({"exchange": {"at": n, "page": "https://site.example/", "exchange": {
+            "request": {"method": method, "url": url, "headers": headers},
+            "response": {"status": 200, "headers": [header("content-type", "application/json")], "body": {"text": body}},
+        }}}));
+    }
+    let mut file = Vec::new();
+    for line in lines {
+        serde_json::to_writer(&mut file, &line)?;
+        file.push(b'\n');
+    }
+    Ok(file)
+}
+
+/// The median and range of five runs.
+fn median_of(mut runs: Vec<Duration>) -> String {
+    runs.sort();
+    format!(
+        "{:.1?}, median of 5, range {:.1?} to {:.1?}",
+        runs[2], runs[0], runs[4]
+    )
+}
+
+/// What `ask about=flows` computes once the session's exchanges are read, and a
+/// `flows_from` check on the captures it is about. The server reads each exchange from
+/// its file first.
+fn flow_rows() -> Res {
+    let captured = Session::from_capture(&login_traffic()?)?;
+    let exchanges: Vec<HttpExchange> = (captured.exchanges.iter())
+        .map(|bytes| serde_json::from_slice(bytes))
+        .collect::<Result<_, _>>()?;
+    let (subject, earlier) = exchanges.split_last().ok_or("no exchange")?;
+    let mut asking = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let found = origins(&subject.request, earlier);
+        asking.push(start.elapsed());
+        assert!(
+            found.iter().any(|o| o.seen.is_none()),
+            "the whole session was read"
+        );
+    }
+    let claim = ClaimKind::FlowsFrom(FlowsFrom {
+        endpoint: "GET api.example/v1/{item}".into(),
+        place: "header:Authorization".into(),
+        source: "POST api.example/v1/{action}".into(),
+        source_place: "body:/token".into(),
+    });
+    let mut evidence: Vec<Raw<'_>> = (captured.exchanges.iter().zip(&exchanges))
+        .filter(|(_, exchange)| is_about(&claim, exchange))
+        .map(|(bytes, _)| {
+            (
+                EvidenceId::of(bytes),
+                EvidenceKind::HttpExchange,
+                &bytes[..],
+            )
+        })
+        .collect();
+    let about = evidence.len();
+    let record = &captured.record;
+    evidence.push((EvidenceId::of(record), EvidenceKind::Session, &record[..]));
+    let mut checking = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let verdict = check_claim(
+            &ClaimId::of(b"flow"),
+            &claim,
+            &evidence,
+            Duration::from_secs(60),
+        )?;
+        checking.push(start.elapsed());
+        assert!(matches!(verdict, Verdict::Held { .. }), "{verdict:?}");
+    }
+    row(
+        "`ask about=flows` after the session is read: the last of 10,000 exchanges, one of its values in none of the others",
+        &median_of(asking),
+    );
+    row(
+        &format!(
+            "A `flows_from` check on a session of 10,000 exchanges, {about} of them about the claim, from their stored bytes"
+        ),
+        &median_of(checking),
     );
     Ok(())
 }

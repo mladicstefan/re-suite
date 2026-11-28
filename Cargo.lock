@@ -971,6 +971,7 @@ dependencies = [
  "ledger-core",
  "ledger-store",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 

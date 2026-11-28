@@ -17,7 +17,8 @@ use ledger_checkers::{
 };
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
-use ledger_core::session::{Direction, Frame, Place, Script, Socket, SourceMap};
+use ledger_core::flow;
+use ledger_core::session::{Direction, Frame, Place, Script, Sent, Socket, SourceMap};
 use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
@@ -695,6 +696,9 @@ pub enum About {
     /// Which code sent the requests of an endpoint, or of one capture given by id:
     /// needs `subject`. Each call stack once, most requests first.
     Trace,
+    /// Where each value of 8 bytes or more a request sends first appeared earlier in
+    /// its session: needs `subject`, the exchange's id.
+    Flows,
 }
 
 /// Whether a claim belongs in the list being asked for.
@@ -751,6 +755,10 @@ pub fn ask(
         About::Trace => {
             let subject = subject.ok_or_else(|| needs("trace", "subject"))?;
             return trace(store, &snapshot, subject, after);
+        }
+        About::Flows => {
+            let subject = subject.ok_or_else(|| needs("flows", "subject"))?;
+            return flows_of(store, &snapshot, subject, after);
         }
         About::Affected => {
             let id = find_claim(ledger, claim.ok_or_else(|| needs("affected", "claim"))?)?;
@@ -1420,6 +1428,198 @@ fn version_rows(versions: &[Version<'_>], rows: &mut Vec<Row>) -> String {
         ));
     }
     format!("technologies: {} at another version\n", versions.len())
+}
+
+/// The longest place shown in a row of `ask about=flows`. A place names a header, a
+/// cookie or a JSON key of a capture: untrusted, and possibly long.
+const SHOWN_PLACE: usize = 100;
+
+/// A place as a row shows it and `after` takes it back: cut, with control characters as `?`.
+fn shown_place(place: &str) -> String {
+    let plain: String = (place.chars())
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    cut(&plain, SHOWN_PLACE)
+}
+
+/// The first session by id that names the exchange `id`, where it is in it, and how
+/// many more sessions name it.
+fn session_naming(
+    store: &Store,
+    ledger: &Ledger,
+    id: &EvidenceId,
+) -> Result<Option<(EvidenceId, Session, usize, usize)>, Rejection> {
+    let mut found = None;
+    let mut others = 0;
+    for session_id in ledger.evidence_of(EvidenceKind::Session) {
+        let record = session(store, session_id)?;
+        let Some(at) = record.exchanges().iter().position(|s| s.exchange == *id) else {
+            continue;
+        };
+        if found.is_none() {
+            found = Some((session_id.clone(), record, at));
+        } else {
+            others += 1;
+        }
+    }
+    Ok(found.map(|(session, record, at)| (session, record, at, others)))
+}
+
+/// The stored exchange `id`, or `None` if it is over the size limit or does not read.
+fn readable_exchange(store: &Store, id: &EvidenceId) -> Option<HttpExchange> {
+    let bytes = store.evidence(id).ok()??;
+    (bytes.len() <= MAX_PARSED_EVIDENCE)
+        .then(|| rmcp::serde_json::from_slice(&bytes).ok())
+        .flatten()
+}
+
+/// One row of `ask about=flows`: a place in the request, its value's length, and where
+/// the value first appeared. `sent` names the session's exchanges.
+fn flow_row(store: &Store, origin: &flow::Origin, sent: &[Sent]) -> String {
+    let (place, len) = (shown_place(&origin.place), origin.len);
+    let Some(seen) = &origin.seen else {
+        return format!("{place}  {len} bytes  not seen earlier in this session");
+    };
+    let id = &sent[seen.at].exchange;
+    let endpoint = readable_exchange(store, id).map_or_else(
+        || "unreadable".to_owned(),
+        |e| {
+            cut(
+                &traffic::endpoint(&e.request.method, &e.request.url),
+                SHOWN_ENDPOINT,
+            )
+        },
+    );
+    let at = format!(
+        "evidence {} ({endpoint}, exchange {})",
+        short(id.as_str()),
+        seen.at + 1
+    );
+    let there = shown_place(&seen.place);
+    if seen.response {
+        format!("{place}  {len} bytes  from the response of {at} at {there}")
+    } else {
+        format!(
+            "{place}  {len} bytes  first sent by the request of {at} at {there}; no earlier response gave it"
+        )
+    }
+}
+
+/// Where each value of at least [`flow::MIN_VALUE`] bytes that the request `id` sends
+/// first appeared earlier in its session, a value seen in a response first, one page
+/// at a time. Places and lengths only, never a value.
+fn flows_of(
+    store: &Store,
+    snapshot: &Snapshot,
+    id: &str,
+    after: Option<&str>,
+) -> Result<String, Rejection> {
+    let ledger = &snapshot.ledger;
+    let exchange_id = only(ledger.evidence_starting(id), id, unknown_evidence)?;
+    if ledger.evidence_kind(exchange_id) != Some(EvidenceKind::HttpExchange) {
+        let message = "about=flows reads a request, and this is not an http_exchange.";
+        let next =
+            "Give a captured exchange's id: ask about=evidence subject=<endpoint> lists them.";
+        return Err(reject("evidence_not_an_exchange", id, message, next));
+    }
+    let Some((session_id, record, at, others)) = session_naming(store, ledger, exchange_id)? else {
+        let message =
+            "No session in this ledger names this exchange, so nothing is known to come before it.";
+        let next = "Import the capture it came from with add_evidence kind=session.";
+        return Err(reject("exchange_in_no_session", id, message, next));
+    };
+    let subject = stored_exchange(store, ledger, exchange_id.as_str())?;
+    let sent = record.exchanges();
+    let mut unread = 0_usize;
+    let earlier = sent[..at].iter().map(|s| {
+        readable_exchange(store, &s.exchange).unwrap_or_else(|| {
+            unread += 1;
+            HttpExchange {
+                request: HttpRequest {
+                    method: String::new(),
+                    url: String::new(),
+                    headers: Vec::new(),
+                    body: None,
+                },
+                response: None,
+            }
+        })
+    });
+    let mut origins = flow::origins(&subject.request, earlier);
+    // Seen in a response first: that is where a flow claim's source is.
+    origins.sort_by_key(|o| o.seen.as_ref().map_or(2, |s| u8::from(!s.response)));
+    let request = &subject.request;
+    let endpoint = traffic::endpoint(&request.method, &request.url);
+    let mut out = format!(
+        "flows into evidence {} ({}), exchange {} of {} in session {}; values of {} bytes or more: {}\n",
+        short(exchange_id.as_str()),
+        cut(&endpoint, SHOWN_ENDPOINT),
+        at + 1,
+        sent.len(),
+        short(session_id.as_str()),
+        flow::MIN_VALUE,
+        origins.len(),
+    );
+    if others > 0 {
+        let _ = writeln!(
+            out,
+            "{others} more sessions name it; this reads the first by id"
+        );
+    }
+    if unread > 0 {
+        let _ = writeln!(
+            out,
+            "{unread} earlier exchanges could not be read and were not searched"
+        );
+    }
+    let from = match after {
+        None => 0,
+        Some(text) => (origins.iter().position(|o| shown_place(&o.place) == text))
+            .map(|at| at + 1)
+            .ok_or_else(|| {
+                let next = "Give `after` the place on the last row of the previous page, or ask again without it.";
+                reject("place_unknown", text, "No row of the list shows this place.", next)
+            })?,
+    };
+    let page: Vec<&flow::Origin> = origins.iter().skip(from).take(PAGE).collect();
+    for origin in &page {
+        let _ = writeln!(out, "{}", flow_row(store, origin, sent));
+    }
+    match (page.last(), origins.len() > from + PAGE) {
+        (Some(last), true) => {
+            let _ = writeln!(
+                out,
+                "more: ask again with after={}",
+                shown_place(&last.place)
+            );
+        }
+        (None, _) => out.push_str("nothing\n"),
+        _ => out.push_str("end\n"),
+    }
+    out.push_str(&flow_next(store, &endpoint, &origins, sent));
+    Ok(stamp(snapshot, &out))
+}
+
+/// The last line of `ask about=flows`: a flow claim to propose for the first value seen
+/// in a response, or what to do when none was.
+fn flow_next(store: &Store, endpoint: &str, origins: &[flow::Origin], sent: &[Sent]) -> String {
+    let given = origins.iter().find_map(|o| {
+        let seen = o.seen.as_ref().filter(|s| s.response)?;
+        let source = readable_exchange(store, &sent[seen.at].exchange)?;
+        let source = traffic::endpoint(&source.request.method, &source.request.url);
+        Some((o, seen, source))
+    });
+    let Some((origin, seen, source)) = given else {
+        return "next: no value of this request was seen in an earlier response; ask about another request, or tell the person the value comes from outside the session".into();
+    };
+    let claim = rmcp::serde_json::json!({
+        "kind": "flows_from",
+        "endpoint": endpoint,
+        "place": origin.place,
+        "source": source,
+        "source_place": seen.place,
+    });
+    format!("next: propose claim={claim} all_captures=true")
 }
 
 /// One page of the indexed captures whose request line belongs to `endpoint`.
@@ -3104,6 +3304,155 @@ mod tests {
         for value in ["s3cret", "hunter2", "ann-0"] {
             assert!(!log.contains(value), "a value was shown: {value}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_value_is_traced_to_the_response_that_gave_it() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let file = dir.path().join("login.session");
+        std::fs::write(&file, LOGIN)?;
+        let path = file.to_str().ok_or("path")?;
+        let imported =
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        let record = session(&store, &named(&store, &imported)?).map_err(|r| r.to_string())?;
+        let exchange = |at: usize| record.exchanges()[at].exchange.to_string();
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+            text
+        };
+        let flows = |subject: &str, after| ask(&store, About::Flows, None, Some(subject), after);
+        let me = say(
+            "the request that sends the token",
+            flows(&exchange(2), None),
+        );
+        assert!(me.contains("from the response of evidence"), "{me}");
+        say(
+            "the login: its password was never seen before",
+            flows(&exchange(1), None),
+        );
+        say(
+            "a session is not a request",
+            flows(&named(&store, &imported)?.to_string(), None),
+        );
+        say("no subject", ask(&store, About::Flows, None, None, None));
+        let har = pages_files_and_operations(dir.path())?;
+        add_evidence(&store, EvidenceKind::HttpExchange, &har).map_err(|r| r.to_string())?;
+        let alone = store
+            .http_evidence(None, 1)?
+            .into_iter()
+            .next()
+            .ok_or("no capture")?
+            .0;
+        let in_none = flows(&alone, None).err().map(|r| r.code);
+        assert_eq!(in_none, Some("exchange_in_no_session"));
+        insta::assert_snapshot!("flows_of", log);
+        for value in ["s3cret", "hunter2", "ann-0"] {
+            assert!(!log.contains(value), "a value was shown: {value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn values_a_response_gave_come_first_and_unread_exchanges_are_counted() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let agent = rmcp::serde_json::json!({"name": "user-agent", "value": "Mozilla/5.0 (X11)"});
+        let sid = rmcp::serde_json::json!({"name": "cookie", "value": "sid=sid-0123456789"});
+        let given =
+            rmcp::serde_json::json!({"name": "set-cookie", "value": "sid=sid-0123456789; Path=/"});
+        let sent = |at: u64, url: &str, headers, response| rmcp::serde_json::json!({"exchange": {"at": at, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": url, "headers": headers}, "response": response}}});
+        let capture = [
+            rmcp::serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}),
+            sent(
+                0,
+                "https://shop.example/",
+                [&agent].to_vec(),
+                rmcp::serde_json::json!({"status": 200, "headers": [given]}),
+            ),
+            sent(
+                10,
+                "https://shop.example/v1/me",
+                [&agent, &sid].to_vec(),
+                rmcp::serde_json::json!({"status": 200}),
+            ),
+        ];
+        let file = dir.path().join("cookie.session");
+        std::fs::write(&file, capture.map(|l| l.to_string()).join("\n"))?;
+        let path = file.to_str().ok_or("path")?;
+        let imported =
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        let record = session(&store, &named(&store, &imported)?).map_err(|r| r.to_string())?;
+        let id = record.exchanges()[1].exchange.to_string();
+        let asked = || ask(&store, About::Flows, None, Some(&id), None).map_err(|r| r.to_string());
+        let rows = asked()?;
+        let cookie = rows.find("cookie:sid  14 bytes  from the response of evidence");
+        let agent = rows.find("header:user-agent  17 bytes  first sent by the request of evidence");
+        assert!(
+            cookie.is_some() && agent.is_some() && cookie < agent,
+            "{rows}"
+        );
+        // An earlier exchange whose file is gone is counted, not searched.
+        let first = record.exchanges()[0].exchange.as_str();
+        std::fs::remove_file(dir.path().join("l.db.evidence").join(first))?;
+        let rows = asked()?;
+        assert!(
+            rows.contains("\n1 earlier exchanges could not be read and were not searched\n"),
+            "{rows}"
+        );
+        assert_eq!(
+            rows.matches("not seen earlier in this session").count(),
+            2,
+            "{rows}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_values_of_a_request_are_paged_by_place() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let query: Vec<String> = (0..PAGE + 3)
+            .map(|n| format!("p{n:02}=value-{n:04}"))
+            .collect();
+        // A name from a capture can hold a line break; a row never does.
+        let url = format!(
+            "https://api.shop.example/v1/search?{}&p%0Ax=value-9999",
+            query.join("&")
+        );
+        let capture = [
+            rmcp::serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["api.shop.example"]}}),
+            rmcp::serde_json::json!({"exchange": {"at": 0, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": url}}}}),
+        ];
+        let file = dir.path().join("search.session");
+        std::fs::write(&file, capture.map(|l| l.to_string()).join("\n"))?;
+        let path = file.to_str().ok_or("path")?;
+        let imported =
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        let record = session(&store, &named(&store, &imported)?).map_err(|r| r.to_string())?;
+        let id = record.exchanges()[0].exchange.to_string();
+        let page =
+            |after| ask(&store, About::Flows, None, Some(&id), after).map_err(|r| r.to_string());
+        let first = page(None)?;
+        let rows = |text: &str| text.lines().filter(|l| l.starts_with("query:")).count();
+        assert_eq!(rows(&first), PAGE, "{first}");
+        let after = (first.lines())
+            .find_map(|l| l.strip_prefix("more: ask again with after="))
+            .ok_or("no next page")?
+            .to_owned();
+        assert_eq!(after, format!("query:p{:02}", PAGE - 1));
+        let second = page(Some(&after))?;
+        assert_eq!(rows(&second), 4, "{second}");
+        assert!(
+            second.lines().any(|l| l.starts_with("query:p?x  10 bytes")),
+            "{second}"
+        );
+        assert!(second.lines().any(|l| l == "end"), "{second}");
+        let unknown = ask(&store, About::Flows, None, Some(&id), Some("query:nowhere"));
+        assert_eq!(unknown.err().map(|r| r.code), Some("place_unknown"));
         Ok(())
     }
 

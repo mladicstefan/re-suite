@@ -132,6 +132,19 @@ pub fn template(path: &str) -> String {
     segments.collect::<Vec<_>>().join("/")
 }
 
+/// A captured request line as an endpoint writes it: the method in upper case, the host
+/// in lower case, and the path's [`template`], without the query.
+#[must_use]
+pub fn endpoint(method: &str, url: &str) -> String {
+    let (host, path) = url_host_and_path(url);
+    format!(
+        "{} {}{}",
+        method.to_ascii_uppercase(),
+        host.to_ascii_lowercase(),
+        template(path)
+    )
+}
+
 /// The captures of one method, host and path template, and what was seen of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
@@ -152,13 +165,7 @@ pub struct Group {
 pub fn group(captured: &[Indexed]) -> Vec<Group> {
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for (at, seen) in captured.iter().enumerate() {
-        let (host, path) = url_host_and_path(&seen.url);
-        let endpoint = format!(
-            "{} {}{}",
-            seen.method.to_ascii_uppercase(),
-            host.to_ascii_lowercase(),
-            template(path)
-        );
+        let endpoint = endpoint(&seen.method, &seen.url);
         let group = groups.entry(endpoint.clone()).or_insert_with(|| Group {
             endpoint,
             captures: Vec::new(),

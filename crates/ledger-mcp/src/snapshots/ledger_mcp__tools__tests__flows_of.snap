@@ -1,0 +1,23 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+the request that sends the token
+seq 4
+flows into evidence cca48097f5dc (GET api.shop.example/v1/me), exchange 3 of 3 in session ce1e29d397c5; values of 8 bytes or more: 1
+header:authorization  22 bytes  from the response of evidence a53fe9e3fe3e (POST api.shop.example/v1/login, exchange 2) at body:/token
+end
+next: propose claim={"endpoint":"GET api.shop.example/v1/me","kind":"flows_from","place":"header:authorization","source":"POST api.shop.example/v1/login","source_place":"body:/token"} all_captures=true
+
+the login: its password was never seen before
+seq 4
+flows into evidence a53fe9e3fe3e (POST api.shop.example/v1/login), exchange 2 of 3 in session ce1e29d397c5; values of 8 bytes or more: 1
+body:/password  14 bytes  not seen earlier in this session
+end
+next: no value of this request was seen in an earlier response; ask about another request, or tell the person the value comes from outside the session
+
+a session is not a request
+REJECTED evidence_not_an_exchange [ce1e29d397c5]: about=flows reads a request, and this is not an http_exchange. Next: Give a captured exchange's id: ask about=evidence subject=<endpoint> lists them.
+
+no subject
+REJECTED argument_missing [subject]: about=flows needs `subject`. Next: Call ask again with that argument.

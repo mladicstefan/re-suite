@@ -9,6 +9,7 @@ ledger-checkers = { version = "0.1.0", path = "../ledger-checkers" }
 ledger-core = { version = "0.1.0", path = "../ledger-core" }
 ledger-store = { version = "0.1.0", path = "../ledger-store" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.154"
 
 [lints]
 workspace = true

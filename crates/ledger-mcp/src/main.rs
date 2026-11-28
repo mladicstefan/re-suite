@@ -132,7 +132,7 @@ impl LedgerServer {
     }
 
     #[tool(
-        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which captured endpoints no claim covers, which playbooks apply, or what changed between two sessions. Lists come 50 rows at a time."
+        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which captured endpoints no claim covers, where a request's values came from, which playbooks apply, or what changed between two sessions. Lists come 50 rows at a time."
     )]
     async fn ask(&self, Parameters(args): Parameters<AskArgs>) -> Result<String, ErrorData> {
         self.blocking("ask", move |store| {
