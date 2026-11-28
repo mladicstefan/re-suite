@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 5] = [
+static PLAYBOOKS: [Playbook; 6] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -59,7 +59,18 @@ static PLAYBOOKS: [Playbook; 5] = [
         why: "the ledger holds captured exchanges whose endpoints no claim covers",
         text: include_str!("../../../playbooks/web/5-map-the-api.md"),
     },
+    Playbook {
+        id: "websocket",
+        title: "8b. WebSocket messages",
+        applies: holds_a_socket,
+        why: "the ledger holds a WebSocket a page opened, with its messages",
+        text: include_str!("../../../playbooks/web/8b-websocket.md"),
+    },
 ];
+
+fn holds_a_socket(_: &Store, ledger: &Ledger) -> bool {
+    ledger.evidence_of(EvidenceKind::Socket).next().is_some()
+}
 
 fn holds_no_session(_: &Store, ledger: &Ledger) -> bool {
     ledger.evidence_of(EvidenceKind::Session).next().is_none()

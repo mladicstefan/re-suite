@@ -2513,6 +2513,37 @@ mod tests {
     }
 
     #[test]
+    fn the_websocket_playbook_applies_once_the_ledger_holds_a_socket() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let listed = |store: &Store| -> Result<bool, Box<dyn std::error::Error>> {
+            let text = ask(store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(text.lines().any(|line| line.starts_with("websocket ")))
+        };
+        let import = |name: &str, text: &str| -> TestResult {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            Ok(())
+        };
+        import("api.session", include_str!("../tests/fixtures/api.session"))?;
+        assert!(!listed(&store)?, "it applies to a session with no socket");
+        import(
+            "chat.session",
+            include_str!("../tests/fixtures/chat.session"),
+        )?;
+        assert!(
+            listed(&store)?,
+            "it does not apply to a session with sockets"
+        );
+        let text = ask(&store, About::Playbooks, None, Some("websocket"), None)
+            .map_err(|r| r.to_string())?;
+        assert!(text.contains("message_schema") && text.contains("## Binary messages"));
+        Ok(())
+    }
+
+    #[test]
     fn the_capture_playbook_applies_until_the_ledger_holds_a_session() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("l.db"))?;

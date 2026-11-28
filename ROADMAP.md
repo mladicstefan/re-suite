@@ -547,6 +547,25 @@ The playbooks:
       comes from an earlier response or cookie
 - [ ] **8. GraphQL, WebSocket and WebAssembly.** Operations and frames as
       claims; a module's imports and exports as facts
+      WebSocket, built: `ledger-capture web` keeps each socket on an approved host
+      with its messages in order (time, direction, text, or binary as base64), up to
+      100,000 messages, 1 MiB a message and 16 MiB a socket, counting what it drops;
+      each is `socket` evidence the session names. The protocol holds no socket for
+      approval, so the host resolver now maps only approved hosts and ports, and a
+      loopback test shows a socket to another port or address is never opened and is
+      listed as blocked. `message_schema` (`WS host/path`, `body.name=value` for one
+      kind of message, a direction, a JSON Schema), checked on every text message it
+      keeps; a refutation names the socket and the message's place, never the payload.
+      `ask` lists a session's sockets and sums one up by direction and by the values
+      of the fields that take few. Playbook `8b`. Tested on real Chromium on loopback;
+      a socket of 100,000 messages imports in 54 ms and checks in 70 ms in process
+      (0.1 s and 0.13 s through the server), bound by parsing JSON on one thread.
+      WebSocket, open: binary messages are kept but never read; a message's place is
+      not tied to the code that sent it (playbook 6); the frames' compression, close
+      codes and a failed handshake are not recorded; sockets are not indexed, so
+      `all_captures` reads every one; no rerun on a new session's sockets (playbook 9);
+      the OpenAPI export leaves message claims out without counting them; a socket's
+      page is the tab's top document, not the frame that opened it
 - [ ] **9. Compare two versions.** Rerun on a new session, plus which
       modules changed
 - [x] **Playbooks reach any agent.** The server lists the playbooks that
