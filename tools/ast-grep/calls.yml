@@ -1,0 +1,159 @@
+# The calls ast-grep looks for in recovered JavaScript, given to it as `--inline-rules`
+# by ledger-mcp's runner (the `ast-grep` adapter). A change here changes the adapter's
+# version, so every tree is searched again with the new rules.
+#
+# Each call rule captures the address as URL, and where the call states it, the method
+# as METHOD, the method name as VERB, or an options object as OPTS. The runner reads
+# the method from them; a call rule's id is the `rule` a call is filed under.
+# The last two rules find no call: they let the runner read a name in an address as the
+# text of a `const` at the top of its module, when nothing else in the module binds it.
+
+id: fetch
+language: JavaScript
+rule:
+  any:
+    - pattern: $F($URL)
+    - pattern: $F($URL, $OPTS)
+constraints:
+  F: {regex: '^((window|self|globalThis)\.)?fetch$'}
+---
+id: xhr
+language: JavaScript
+rule:
+  any:
+    - pattern: $X.open($METHOD, $URL)
+    - pattern: $X.open($METHOD, $URL, $$$)
+constraints:
+  METHOD: {regex: '^["''`](?i:get|post|put|delete|patch|head|options)["''`]$'}
+---
+id: websocket
+language: JavaScript
+rule:
+  any:
+    - pattern: new $C($URL)
+    - pattern: new $C($URL, $$$)
+constraints:
+  C: {regex: '^((window|self|globalThis)\.)?WebSocket$'}
+---
+id: event-source
+language: JavaScript
+rule:
+  any:
+    - pattern: new $C($URL)
+    - pattern: new $C($URL, $$$)
+constraints:
+  C: {regex: '^((window|self|globalThis)\.)?EventSource$'}
+---
+id: beacon
+language: JavaScript
+rule:
+  any:
+    - pattern: $N.sendBeacon($URL)
+    - pattern: $N.sendBeacon($URL, $$$)
+constraints:
+  N: {regex: '^((window|self|globalThis)\.)?navigator$'}
+---
+id: axios
+language: JavaScript
+rule:
+  any:
+    - pattern: axios($URL)
+    - pattern: axios($URL, $OPTS)
+    - pattern: axios.$VERB($URL)
+    - pattern: axios.$VERB($URL, $$$)
+constraints:
+  VERB: {regex: '^(request|get|delete|head|options|post|put|patch)$'}
+---
+id: jquery
+language: JavaScript
+rule:
+  any:
+    - pattern: $Q.$VERB($URL)
+    - pattern: $Q.$VERB($URL, $OPTS)
+    - pattern: $Q.$VERB($URL, $OPTS, $$$)
+constraints:
+  Q: {regex: '^(\$|jQuery)$'}
+  VERB: {regex: '^(ajax|get|getJSON|post)$'}
+---
+# An HTTP client such as an axios instance: a verb called with an address that starts
+# like one, so that `map.get("key")` is not taken for a request.
+id: client
+language: JavaScript
+rule:
+  any:
+    - pattern: $C.$VERB($URL)
+    - pattern: $C.$VERB($URL, $$$)
+constraints:
+  C: {not: {regex: '^(axios|\$|jQuery)$'}}
+  VERB: {regex: '^(get|post|put|patch|delete)$'}
+  URL: {regex: '^["''`](/|https?://)'}
+---
+# A string `const` at the top of a module. The double `not` keeps the declaration it is
+# in out of the output: ast-grep prints every node a positive relation matched.
+id: const-string
+language: JavaScript
+rule:
+  kind: variable_declarator
+  all:
+    - has: {field: name, kind: identifier, pattern: $NAME}
+    - has:
+        field: value
+        pattern: $VALUE
+        any:
+          - kind: string
+          - kind: template_string
+            not: {has: {kind: template_substitution}}
+    - not:
+        not:
+          inside:
+            kind: lexical_declaration
+            regex: '^const\b'
+            inside:
+              any:
+                - kind: program
+                - kind: export_statement
+                  inside: {kind: program}
+---
+# A name bound again in its module, where a declaration at the top of the module has the
+# same name: a parameter, a declaration, a function or class name, a caught error, a loop
+# variable or an import. What it binds may also be a reference among the parameters, which
+# is only counted as a binding too.
+id: binds
+language: JavaScript
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: shorthand_property_identifier_pattern
+    - pattern: $NAME
+    - not:
+        not:
+          any:
+            - inside: {kind: formal_parameters, stopBy: end}
+            - inside: {kind: arrow_function, field: parameter}
+            - inside: {kind: variable_declarator, field: name, stopBy: end}
+            - inside:
+                field: name
+                any:
+                  - kind: function_declaration
+                  - kind: function_expression
+                  - kind: generator_function_declaration
+                  - kind: generator_function
+                  - kind: class_declaration
+                  - kind: class
+            - inside: {kind: catch_clause, field: parameter, stopBy: end}
+            - inside: {kind: for_in_statement, field: left, stopBy: end}
+            - inside: {kind: import_clause, stopBy: end}
+    - not:
+        not:
+          inside:
+            stopBy: end
+            kind: program
+            has:
+              any:
+                - kind: lexical_declaration
+                  has: {kind: variable_declarator, has: {field: name, pattern: $NAME}}
+                - kind: export_statement
+                  has:
+                    kind: lexical_declaration
+                    has: {kind: variable_declarator, has: {field: name, pattern: $NAME}}

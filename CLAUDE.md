@@ -22,6 +22,10 @@ target; all checks replay captures.
 - `crates/ledger-cli`: prints claims with status from a ledger file. `ledger-capture` takes what only a person may capture: `memory` of a running process, a `web` session in Chromium. Its second binary, `ledger-capture`, is how a person takes a live capture.
 - `playbooks/`: what an agent does in each situation, one file each. `ask about=playbooks` serves the ones that apply, from the table in `crates/ledger-mcp/src/playbooks.rs`.
 - `crates/ledger-bench`: `cargo run --release -p ledger-bench` checks the ROADMAP.md budgets.
+- `tools/`: what of ours the outside tools run: `ast-grep/calls.yml` (the code-search
+  rules, compiled into ledger-mcp; a change to them is a new tool version),
+  `fingerprint` (the Wappalyzer wrapper) and `js` (the npm lockfile).
+- `playbooks/web/`: one file per playbook, each a row in ledger-mcp's `playbooks.rs`.
 
 ## Checks
 - Tools: `flake.nix` pins every outside tool (Rust, cargo tools, bubblewrap, Rizin, Kaitai compiler, gdb, uv, llvm, Node, Chromium).

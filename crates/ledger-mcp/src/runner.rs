@@ -16,9 +16,11 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ledger_checkers::{MAX_PARSED_EVIDENCE, RIZIN_COMMANDS, rizin_facts};
+use ledger_core::code_facts::{Call, entries, literal, method, template_of};
 use ledger_core::source_tree::{Module, ModulePath, Split};
 use ledger_core::{
-    Event, EvidenceId, EvidenceKind, Session, SourceTree, Technology, TechnologyFacts, ToolRef,
+    CodeFacts, Event, EvidenceId, EvidenceKind, Session, SourceTree, Technology, TechnologyFacts,
+    ToolRef,
 };
 use ledger_os::TempDir;
 use ledger_store::{Store, StoreError};
@@ -48,6 +50,9 @@ const MAX_WRITTEN_FILE: u64 = 64 * MIB;
 /// memory until they are stored.
 const MAX_WRITTEN: u64 = 256 * MIB;
 
+/// The directory, in a run's own, that a source tree's modules are written into.
+const SRC: &str = "src";
+
 /// What one run reads. Only the inputs are recorded: anything else it is given, the
 /// inputs name by content hash, so the inputs alone decide the output.
 #[derive(Clone, Copy)]
@@ -57,6 +62,8 @@ enum Reads {
     /// One session, with every piece of evidence of this kind that it names written
     /// beside it under its id: its exchanges, or its scripts' sources.
     Session(EvidenceKind),
+    /// One source tree, with each of its modules written under [`SRC`] at its path.
+    Tree,
 }
 
 /// The files a run left under [`OUT`], by their path there.
@@ -89,6 +96,9 @@ pub struct Adapter {
     env: &'static str,
     /// Arguments that make it print its version on the first line.
     version: &'static [&'static str],
+    /// Text of ours it is given in its arguments, such as a rule set, or nothing. A
+    /// hash of it is part of the version, so changing it is a new version.
+    rules: &'static str,
     reads: Reads,
     /// Put after the id each file it reads is named by, for a program that decides
     /// what a file is by its name.
@@ -115,6 +125,7 @@ pub static RIZIN: Adapter = Adapter {
     id: "rizin",
     env: "LEDGER_TOOL_RIZIN",
     version: &["-v"],
+    rules: "",
     reads: Reads::Inputs(1, EvidenceKind::Artifact),
     named: "",
     args: rizin_args,
@@ -133,6 +144,7 @@ pub static FINGERPRINT: Adapter = Adapter {
     id: "fingerprint",
     env: "LEDGER_TOOL_FINGERPRINT",
     version: &["--version"],
+    rules: "",
     reads: Reads::Session(EvidenceKind::HttpExchange),
     named: "",
     args: fingerprint_args,
@@ -159,6 +171,7 @@ pub static WAKARU: Adapter = Adapter {
     id: "wakaru",
     env: "LEDGER_TOOL_WAKARU",
     version: &["--version"],
+    rules: "",
     reads: Reads::Inputs(1, EvidenceKind::Artifact),
     named: ".js",
     args: wakaru_args,
@@ -173,8 +186,34 @@ pub static WAKARU: Adapter = Adapter {
     known: OnceLock::new(),
 };
 
+/// The rule set ast-grep runs, from `tools/ast-grep/calls.yml`.
+const CALLS: &str = include_str!("../../../tools/ast-grep/calls.yml");
+// Linux takes no single argument longer than 128 KiB.
+const _: () = assert!(CALLS.len() < 128 << 10);
+
+/// ast-grep runs the rule set [`CALLS`] over the modules of one source tree, each a
+/// file at its path, and prints each call it finds that names an address.
+pub static AST_GREP: Adapter = Adapter {
+    id: "ast-grep",
+    env: "LEDGER_TOOL_AST_GREP",
+    version: &["--version"],
+    rules: CALLS,
+    reads: Reads::Tree,
+    named: "",
+    args: ast_grep_args,
+    limit: Duration::from_secs(300),
+    // 42 MiB on the 105 modules of the trial.
+    memory: 2048 * MIB,
+    // 295 KB for those 105 modules: a match is a line of a few hundred bytes.
+    printed: 64 * MIB,
+    output: EvidenceKind::CodeFacts,
+    parse: ast_grep_output,
+    turn: Semaphore::const_new(1),
+    known: OnceLock::new(),
+};
+
 /// Every outside tool. The next one is an entry here and its output parser.
-static ADAPTERS: [&Adapter; 3] = [&RIZIN, &FINGERPRINT, &WAKARU];
+static ADAPTERS: [&Adapter; 4] = [&RIZIN, &FINGERPRINT, &WAKARU, &AST_GREP];
 
 /// The sandbox stops the analysis from running commands or writing files.
 fn rizin_args(files: &[PathBuf]) -> Vec<OsString> {
@@ -369,6 +408,248 @@ fn wakaru_output(
     Ok(Made { beside, record })
 }
 
+/// The modules under [`SRC`], with every ignore file and hidden name searched too: a
+/// module can be named anything.
+fn ast_grep_args(_: &[PathBuf]) -> Vec<OsString> {
+    let scan = ["scan", "--inline-rules", CALLS, "--json=stream"];
+    let ignore = ["hidden", "dot", "exclude", "global", "parent", "vcs"];
+    let ignore = ignore.into_iter().flat_map(|what| ["--no-ignore", what]);
+    (scan.into_iter().chain(ignore).chain([SRC]))
+        .map(OsString::from)
+        .collect()
+}
+
+/// What `ast-grep scan --json=stream` prints for one match, of what is kept.
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Matched {
+    #[serde(rename = "ruleId")]
+    rule: String,
+    file: String,
+    range: Span,
+    #[serde(rename = "metaVariables")]
+    captured: Captures,
+}
+
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Span {
+    /// Counted from 0; the column counts characters.
+    start: Spot,
+    #[serde(rename = "byteOffset")]
+    bytes: Bytes,
+}
+
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Spot {
+    line: u32,
+    column: u32,
+}
+
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Bytes {
+    start: u64,
+}
+
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Captures {
+    single: BTreeMap<String, Captured>,
+}
+
+#[derive(rmcp::serde::Deserialize)]
+#[serde(crate = "rmcp::serde")]
+struct Captured {
+    text: String,
+    range: Span,
+}
+
+impl Matched {
+    fn text(&self, name: &str) -> Option<&str> {
+        self.captured.single.get(name).map(|c| c.text.as_str())
+    }
+}
+
+/// What the rules found in one module: its calls, the `const` declarations at its
+/// top with the byte their name is at, and every byte a name with such a declaration
+/// is bound at.
+#[derive(Default)]
+struct InModule {
+    calls: Vec<Matched>,
+    consts: BTreeMap<String, Vec<(u64, String)>>,
+    binds: BTreeMap<String, BTreeSet<u64>>,
+}
+
+impl InModule {
+    fn add(&mut self, matched: Matched) -> Result<(), String> {
+        let name = || {
+            let name = matched.captured.single.get("NAME");
+            name.map(|c| (c.text.clone(), c.range.bytes.start))
+                .ok_or("a name rule captured no name")
+        };
+        match matched.rule.as_str() {
+            "const-string" => {
+                let (name, at) = name()?;
+                let value = matched.text("VALUE").ok_or("a const captured no value")?;
+                self.consts
+                    .entry(name)
+                    .or_default()
+                    .push((at, value.to_owned()));
+            }
+            "binds" => {
+                let (name, at) = name()?;
+                self.binds.entry(name).or_default().insert(at);
+            }
+            _ => self.calls.push(matched),
+        }
+        Ok(())
+    }
+
+    /// The text of each `const` declared once at the top of the module, with a literal
+    /// for a value, whose name nothing else in the module binds.
+    fn readable(&self) -> BTreeMap<&str, String> {
+        let mut out = BTreeMap::new();
+        for (name, declared) in &self.consts {
+            let [(at, value)] = &declared[..] else {
+                continue;
+            };
+            let once = self
+                .binds
+                .get(name)
+                .is_none_or(|bound| bound.iter().all(|b| b == at));
+            if let Some(text) = literal(value).filter(|_| once) {
+                out.insert(name.as_str(), text);
+            }
+        }
+        out
+    }
+}
+
+/// The method a call states and the address it names, as its rule reads them; `None`
+/// for a call whose options name no address. A rule id that is not in [`CALLS`] is an error.
+fn stated(matched: &Matched) -> Result<Option<(Option<String>, &str)>, String> {
+    let url = matched.text("URL").ok_or("a call captured no address")?;
+    let reads_config = matches!(matched.rule.as_str(), "axios" | "jquery");
+    let (address, options) = match entries(url).filter(|_| reads_config) {
+        Some(config) => match config.into_iter().find(|(key, _)| key == "url") {
+            Some((_, address)) => (address, Some(url)),
+            None => return Ok(None),
+        },
+        None => (url, matched.text("OPTS")),
+    };
+    // Options that are an object literal and do not name the method ask for GET.
+    let from = |keys: &[&str]| {
+        let Some(options) = options else {
+            return Some("GET".to_owned());
+        };
+        let found = entries(options)?;
+        match found
+            .into_iter()
+            .find(|(key, _)| keys.contains(&key.as_str()))
+        {
+            Some((_, value)) => literal(value).and_then(|m| method(&m)),
+            None => Some("GET".to_owned()),
+        }
+    };
+    let verb = matched.text("VERB");
+    let method = match (matched.rule.as_str(), verb) {
+        ("fetch", _) | ("axios", None | Some("request")) => from(&["method"]),
+        ("xhr", _) => matched
+            .text("METHOD")
+            .and_then(literal)
+            .and_then(|m| method(&m)),
+        ("websocket", _) => None,
+        ("event-source", _) | ("jquery", Some("getJSON")) => Some("GET".to_owned()),
+        ("beacon", _) => Some("POST".to_owned()),
+        ("jquery", Some("ajax")) => from(&["method", "type"]),
+        ("axios" | "jquery" | "client", Some(verb)) => method(verb),
+        (rule, _) => {
+            return Err(format!(
+                "it names the rule {rule:?}, which the server does not run"
+            ));
+        }
+    };
+    Ok(Some((method, address)))
+}
+
+/// Counted from 1, as an editor counts.
+fn from_one(n: u32) -> Result<std::num::NonZeroU32, String> {
+    n.checked_add(1)
+        .and_then(std::num::NonZeroU32::new)
+        .ok_or_else(|| "a position past the end".into())
+}
+
+/// The calls ast-grep found in the tree it read, as stored `code_facts`. Each match
+/// must be in a module of the tree and come from one of the rules.
+fn ast_grep_output(
+    store: &Store,
+    tool: &ToolRef,
+    inputs: &BTreeSet<EvidenceId>,
+    printed: &[u8],
+    _: Wrote,
+) -> Result<Made, Rejection> {
+    let unusable = |why: String| {
+        let message = format!("ast-grep's output cannot be used: {why}.");
+        reject("tool_output_unreadable", tool.id.as_str(), message, FAILED)
+    };
+    let tree_id = inputs
+        .first()
+        .cloned()
+        .ok_or_else(|| unusable("it read no tree".into()))?;
+    let record = store
+        .evidence(&tree_id)?
+        .ok_or_else(|| unknown_evidence(tree_id.as_str()))?;
+    let tree = SourceTree::read(&record).map_err(unusable)?;
+    let mut found: BTreeMap<&ModulePath, InModule> = BTreeMap::new();
+    for line in printed
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
+    {
+        let matched: Matched =
+            rmcp::serde_json::from_slice(line).map_err(|e| unusable(e.to_string()))?;
+        let path = matched
+            .file
+            .strip_prefix(SRC)
+            .and_then(|f| f.strip_prefix('/'));
+        let module = path.and_then(|path| tree.modules().get_key_value(path));
+        let (module, _) = module.ok_or_else(|| {
+            unusable(format!(
+                "it names {}, which is no module of the tree",
+                matched.file
+            ))
+        })?;
+        found
+            .entry(module)
+            .or_default()
+            .add(matched)
+            .map_err(unusable)?;
+    }
+    let mut calls = Vec::new();
+    for (module, inside) in &found {
+        let readable = inside.readable();
+        let consts: BTreeMap<&str, &str> = readable.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        for matched in &inside.calls {
+            let Some((method, address)) = stated(matched).map_err(unusable)? else {
+                continue;
+            };
+            calls.push(Call {
+                module: (*module).clone(),
+                line: from_one(matched.range.start.line).map_err(unusable)?,
+                column: from_one(matched.range.start.column).map_err(unusable)?,
+                rule: matched.rule.clone(),
+                method,
+                address: address.to_owned(),
+                template: template_of(address, &consts),
+            });
+        }
+    }
+    let script = tree.script().clone();
+    let facts = CodeFacts::new(tool.clone(), tree_id, script, calls).map_err(unusable)?;
+    checkable(tool, &facts).map(Made::alone)
+}
+
 /// The adapter agents call `id`.
 ///
 /// # Errors
@@ -436,7 +717,7 @@ async fn derive_with(
     }
     let into = Arc::clone(&store);
     let (dir, root, command) = off_executor(move || {
-        let (dir, root, paths) = materialised(&into, &files, adapter.named)?;
+        let (dir, root, paths) = materialised(&into, &files)?;
         let mut command = confined(adapter.id, &program, Some(&root))?;
         command.args((adapter.args)(&paths));
         Ok((dir, root, command))
@@ -539,17 +820,19 @@ fn written(id: &'static str, out: &Path) -> Result<Wrote, Rejection> {
     Ok(wrote)
 }
 
-/// What one run is given, inputs first and then, for a session, the evidence it names
-/// that the tool reads. Refuses inputs the tool does not read, and a session that names
-/// evidence this ledger does not hold.
+/// What one run is given, each with the name of its file in the run's directory: the
+/// inputs first, then for a session the evidence it names that the tool reads, or for
+/// a tree its modules. Refuses inputs the tool does not read, and a session or a tree
+/// that names evidence this ledger does not hold.
 fn readable(
     store: &Store,
     adapter: &Adapter,
     inputs: &BTreeSet<EvidenceId>,
-) -> Result<Vec<EvidenceId>, Rejection> {
-    let (count, kind, beside) = match adapter.reads {
-        Reads::Inputs(count, kind) => (count, kind, None),
-        Reads::Session(beside) => (1, EvidenceKind::Session, Some(beside)),
+) -> Result<Vec<(EvidenceId, String)>, Rejection> {
+    let (count, kind) = match adapter.reads {
+        Reads::Inputs(count, kind) => (count, kind),
+        Reads::Session(_) => (1, EvidenceKind::Session),
+        Reads::Tree => (1, EvidenceKind::SourceTree),
     };
     let held = |e: &EvidenceId, kind| store.snapshot().ledger.evidence_kind(e) == Some(kind);
     if inputs.len() != count || !inputs.iter().all(|e| held(e, kind)) {
@@ -560,26 +843,48 @@ fn readable(
             "No output was recorded. Add the input with add_evidence first, then name its id in `inputs`.",
         ));
     }
-    let mut files: Vec<EvidenceId> = inputs.iter().cloned().collect();
-    let Some(beside) = beside else {
-        return Ok(files);
+    let named = |id: &EvidenceId| format!("{id}{}", adapter.named);
+    let mut files: Vec<(EvidenceId, String)> =
+        inputs.iter().map(|id| (id.clone(), named(id))).collect();
+    let lacks = |id: &EvidenceId, kind, what: &str| {
+        let message = format!(
+            "The {what} names it as {}, and this ledger does not hold it.",
+            kind_name(kind)
+        );
+        reject("tool_inputs_wrong", id, message, IMPORT_AGAIN)
     };
     let mut seen = inputs.clone();
     for input in inputs {
-        let record = store.evidence(input)?;
-        let record = record.ok_or_else(|| unknown_evidence(input.as_str()))?;
-        let session = Session::read(&record)
-            .map_err(|why| reject("evidence_malformed", input, format!("{why}."), IMPORT_AGAIN))?;
-        for (id, kind) in session.named().filter(|(_, kind)| *kind == beside) {
-            if !held(id, kind) {
-                let message = format!(
-                    "The session names it as {}, and this ledger does not hold it.",
-                    kind_name(kind)
-                );
-                return Err(reject("tool_inputs_wrong", id, message, IMPORT_AGAIN));
+        let record = || -> Result<_, Rejection> {
+            let record = store.evidence(input)?;
+            record.ok_or_else(|| unknown_evidence(input.as_str()))
+        };
+        match adapter.reads {
+            Reads::Inputs(..) => {}
+            Reads::Session(beside) => {
+                let session = Session::read(&record()?).map_err(|why| {
+                    reject("evidence_malformed", input, format!("{why}."), IMPORT_AGAIN)
+                })?;
+                for (id, kind) in session.named().filter(|(_, kind)| *kind == beside) {
+                    if !held(id, kind) {
+                        return Err(lacks(id, kind, "session"));
+                    }
+                    if seen.insert(id.clone()) {
+                        files.push((id.clone(), named(id)));
+                    }
+                }
             }
-            if seen.insert(id.clone()) {
-                files.push(id.clone());
+            Reads::Tree => {
+                let tree = SourceTree::read(&record()?).map_err(|why| {
+                    let next = "No output was recorded. Recover the tree again with add_evidence kind=source_tree.";
+                    reject("evidence_malformed", input, format!("{why}."), next)
+                })?;
+                for (path, module) in tree.modules() {
+                    if !held(&module.source, EvidenceKind::Artifact) {
+                        return Err(lacks(&module.source, EvidenceKind::Artifact, "tree"));
+                    }
+                    files.push((module.source.clone(), format!("{SRC}/{}", path.as_str())));
+                }
             }
         }
     }
@@ -621,7 +926,13 @@ async fn version(adapter: &'static Adapter, program: &Path) -> Result<String, Re
             FAILED,
         ));
     }
-    Ok(adapter.known.get_or_init(|| version.to_owned()).clone())
+    let version = if adapter.rules.is_empty() {
+        version.to_owned()
+    } else {
+        let rules = EvidenceId::of(adapter.rules.as_bytes());
+        format!("{version}, rules {}", &rules.as_str()[..12])
+    };
+    Ok(adapter.known.get_or_init(|| version).clone())
 }
 
 /// The confined program in `work`, which gets nothing of this server's: no
@@ -731,12 +1042,11 @@ async fn over_memory(adapter: &Adapter, pid: u32) -> Rejection {
     }
 }
 
-/// Each piece of evidence as a file named by its id and `named`, in a new directory
-/// only this user can open, with the directory's absolute path.
+/// Each piece of evidence as a file at its name, in a new directory only this user
+/// can open, with the directory's absolute path.
 fn materialised(
     store: &Store,
-    inputs: &[EvidenceId],
-    named: &str,
+    inputs: &[(EvidenceId, String)],
 ) -> Result<(TempDir, PathBuf, Vec<PathBuf>), Rejection> {
     let unwritable = |e: std::io::Error| {
         let message = format!("They could not be written for the tool: {e}.");
@@ -747,10 +1057,14 @@ fn materialised(
     // of which start a process or open a connection.
     let root = ledger_os::absolute(dir.path()).map_err(unwritable)?;
     let mut files = Vec::with_capacity(inputs.len());
-    for id in inputs {
+    for (id, name) in inputs {
         let bytes = store.evidence(id)?;
         let bytes = bytes.ok_or_else(|| unknown_evidence(id.as_str()))?;
-        let file = root.join(format!("{id}{named}"));
+        // A name is an id or a module path under `src`: a relative path of plain names.
+        let file = root.join(name);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(unwritable)?;
+        }
         std::fs::write(&file, &*bytes).map_err(unwritable)?;
         files.push(file);
     }
@@ -812,6 +1126,7 @@ async fn off_executor<T: Send + 'static>(
 mod tests {
     use super::*;
     use crate::tools::About;
+    use ledger_core::CodeFacts;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -872,6 +1187,7 @@ mod tests {
             id: "fake",
             env: "LEDGER_TOOL_FAKE",
             version: &["-c", "echo fake 1.2"],
+            rules: "",
             reads: Reads::Inputs(1, EvidenceKind::Artifact),
             named: "",
             args,
@@ -1196,16 +1512,16 @@ mod tests {
         assert_eq!(
             ranges,
             [
-                ("entry.js", vec![(873, 879)]),
-                ("module-318.js", vec![(27, 178)]),
-                ("module-642.js", vec![(194, 260)]),
-                ("module-907.js", vec![(276, 427)]),
+                ("entry.js", vec![(960, 966)]),
+                ("module-318.js", vec![(27, 265)]),
+                ("module-642.js", vec![(281, 347)]),
+                ("module-907.js", vec![(363, 514)]),
             ]
         );
         let bytes = |range: std::ops::Range<usize>| &BUNDLE.as_bytes()[range];
-        assert!(bytes(27..178).starts_with(br#""use strict";r.d(t,{c:()=>o})"#));
-        assert!(bytes(27..178).ends_with(b".then(e=>e.json())}"));
-        assert_eq!(bytes(873..879), b"r(907)");
+        assert!(bytes(27..265).starts_with(br#""use strict";r.d(t,{c:()=>o,p:()=>s})"#));
+        assert!(bytes(27..265).ends_with(b"body:JSON.stringify(e)})}"));
+        assert_eq!(bytes(960..966), b"r(907)");
         let text = |path: &str| -> Result<String, Box<dyn std::error::Error>> {
             let source = &tree.modules()[path].source;
             assert_eq!(
@@ -1305,7 +1621,7 @@ mod tests {
         let playbooks = || crate::tools::ask(&store, About::Playbooks, None, None, None);
         let listed = ask(About::Evidence).map_err(|r| r.to_string())?;
         let row = format!(
-            "script {}  885 bytes  {MAIN}  no tree yet; source map at main.4f2a.js.map, which only the person can get, by capturing that address\nend",
+            "script {}  972 bytes  {MAIN}  no tree yet; source map at main.4f2a.js.map, which only the person can get, by capturing that address\nend",
             &script.as_str()[..12]
         );
         assert!(listed.ends_with(&row), "{listed}");
@@ -1375,6 +1691,246 @@ mod tests {
         );
         let listed = playbooks().map_err(|r| r.to_string())?;
         assert!(!listed.contains("recover-source"), "{listed}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ast_grep_reads_the_calls_of_the_tree_recovered_from_the_cart_bundle_once() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let (store, _, script) = with_bundle(dir.path())?;
+        let wakaru = std::env::var_os(WAKARU.env);
+        let tree = derive_with(Arc::clone(&store), &WAKARU, wakaru, [script.clone()].into());
+        let tree = tree.await.map_err(|r| r.to_string())?;
+        let playbooks = || crate::tools::ask(&store, About::Playbooks, None, None, None);
+        let listed = playbooks().map_err(|r| r.to_string())?;
+        assert!(listed.contains("\napi-in-code  4. "), "{listed}");
+
+        let inputs = BTreeSet::from([tree.clone()]);
+        let program = std::env::var_os(AST_GREP.env);
+        let ran = derive_with(Arc::clone(&store), &AST_GREP, program, inputs.clone()).await;
+        let output = ran.map_err(|r| r.to_string())?;
+        let facts = CodeFacts::read(&store.evidence(&output)?.ok_or("not stored")?)?;
+        let calls: Vec<(String, &str, Option<&str>, Option<&str>)> = (facts.calls().iter())
+            .map(|c| (c.at(), &*c.rule, c.method.as_deref(), c.template.as_deref()))
+            .collect();
+        // The base address is a `const` at the top of the module; Wakaru wrote each
+        // address as a template literal.
+        assert_eq!(
+            calls,
+            [
+                (
+                    "module-318.js:3:12".to_owned(),
+                    "fetch",
+                    Some("GET"),
+                    Some("https://api.shop.example/v1/cart/{}")
+                ),
+                (
+                    "module-318.js:8:12".to_owned(),
+                    "fetch",
+                    Some("POST"),
+                    Some("https://api.shop.example/v1/orders")
+                ),
+            ]
+        );
+        assert_eq!(facts.calls()[0].address, "`${n}/cart/${e}`");
+        assert_eq!(
+            (facts.tree(), facts.script(), facts.found()),
+            (&tree, &script, 2)
+        );
+        let rules = EvidenceId::of(CALLS.as_bytes());
+        let version = AST_GREP.known.get().ok_or("no version")?;
+        assert!(
+            version.ends_with(&format!(", rules {}", &rules.as_str()[..12])),
+            "{version}"
+        );
+        let tool = ToolRef {
+            id: AST_GREP.id.into(),
+            version: version.clone(),
+        };
+        assert_eq!(facts.tool(), &tool);
+        let ledger = &store.snapshot().ledger;
+        assert_eq!(ledger.derivation_of(&output), Some((&tool, &inputs)));
+        // The session's one request is to the cart; nothing it captured places an order.
+        let reply = crate::tools::made(&store, &output).map_err(|r| r.to_string())?;
+        let expected = format!(
+            "\ncalls 2, read as a template 2, distinct addresses 2\ncompared with requests 1, of the sessions that loaded it from {MAIN}\nno capture shows 1 of 2:\nPOST api.shop.example/v1/orders  module-318.js:8:12"
+        );
+        assert!(reply.ends_with(&expected), "{reply}\nexpected{expected}");
+
+        // The second call finds the run made: a process started now would fail.
+        let seq = store.snapshot().seq;
+        let nowhere = Some("/no/such/program".into());
+        let again = derive_with(Arc::clone(&store), &AST_GREP, nowhere, inputs).await;
+        assert_eq!(again.map_err(|r| r.to_string())?, output);
+        assert_eq!(store.snapshot().seq, seq, "the cached run logged an event");
+        let listed = playbooks().map_err(|r| r.to_string())?;
+        assert!(!listed.contains("api-in-code"), "{listed}");
+        Ok(())
+    }
+
+    /// A ledger holding a source tree of these modules, written by hand, and its id.
+    fn with_tree(
+        dir: &Path,
+        modules: &[(&str, &str)],
+    ) -> Result<(Arc<Store>, EvidenceId), Box<dyn std::error::Error>> {
+        let store = Store::open(dir.join("l.db"))?;
+        let mut tree = BTreeMap::new();
+        for (path, text) in modules {
+            let source = store.add_evidence(EvidenceKind::Artifact, text.as_bytes())?;
+            let ranges = Vec::new();
+            tree.insert(ModulePath::new(*path)?, Module { source, ranges });
+        }
+        let tool = ToolRef {
+            id: WAKARU.id.into(),
+            version: "1.17.0".into(),
+        };
+        let (script, format) = (EvidenceId::of(b"script"), "unknown".to_owned());
+        let record = SourceTree::new(tool, script, format, Split::Structural, tree)?;
+        let record = rmcp::serde_json::to_vec(&record)?;
+        let id = store.add_evidence(EvidenceKind::SourceTree, &record)?;
+        Ok((Arc::new(store), id))
+    }
+
+    /// One module per rule: the calls it finds, then a near miss it does not.
+    const RULES: [(&str, &str); 11] = [
+        (
+            "fetch.js",
+            "fetch(\"/v1/a\", { method: \"put\" });\nwindow.fetch(`/v1/b/${id}`);\nfetch(\"/v1/c\", options);\nfetch(\"/v1/d\", { credentials: \"include\" });\ncache.fetch(\"/v1/near\");\n",
+        ),
+        (
+            "xhr.js",
+            "xhr.open(\"POST\", \"/v1/upload\", true);\nwindow.open(\"/v1/near\", \"_blank\");\n",
+        ),
+        (
+            "websocket.js",
+            "new WebSocket(\"wss://live.shop.example/v1/feed\");\nnew MyWebSocket(\"wss://near.example/\");\n",
+        ),
+        (
+            "event-source.js",
+            "new EventSource(\"/v1/events\");\nnew EventSourceMock(\"/v1/near\");\n",
+        ),
+        (
+            "beacon.js",
+            "navigator.sendBeacon(\"/v1/seen\", data);\ntracker.sendBeacon(\"/v1/near\");\n",
+        ),
+        (
+            "axios.js",
+            "axios.post(\"/v1/login\", body);\naxios({ url: \"/v1/cart\", method: \"delete\" });\naxios(\"/v1/plain\");\naxios.create({ baseURL: \"/v1/near\" });\n",
+        ),
+        (
+            "jquery.js",
+            "$.ajax({ url: \"/v1/save\", type: \"PUT\" });\njQuery.getJSON(\"/v1/list\");\n$.post(\"/v1/post\", form);\n$(\".near\").get(0);\n",
+        ),
+        (
+            "client.js",
+            "api.patch(`/v1/profile/${id}`, changes);\nsettings.get(\"theme\");\n",
+        ),
+        // A `const` at the top is read as its text, unless the module binds its name again.
+        (
+            "consts.js",
+            "const BASE = \"https://api.shop.example\";\nconst n = \"/v1/near\";\nfetch(`${BASE}/v1/items`);\nfunction f(n) { return fetch(n + \"/x\"); }\n",
+        ),
+        // A hidden name is searched, and an ignore file among the modules hides nothing.
+        (".chunks/late.js", "fetch(\"/v1/late\");\n"),
+        (".ignore", "*\n"),
+    ];
+
+    #[tokio::test]
+    async fn each_rule_finds_its_call_and_not_its_near_miss() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, tree) = with_tree(dir.path(), &RULES)?;
+        let program = std::env::var_os(AST_GREP.env);
+        let ran = derive_with(Arc::clone(&store), &AST_GREP, program, [tree].into()).await;
+        let output = ran.map_err(|r| r.to_string())?;
+        let facts = CodeFacts::read(&store.evidence(&output)?.ok_or("not stored")?)?;
+        let found: Vec<String> = (facts.calls().iter())
+            .map(|c| {
+                let method = c.method.as_deref().unwrap_or("-");
+                let template = c.template.as_deref().unwrap_or("-");
+                format!("{} {} {method} {template}", c.at(), c.rule)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ".chunks/late.js:1:1 fetch GET /v1/late",
+                "axios.js:1:1 axios POST /v1/login",
+                "axios.js:2:1 axios DELETE /v1/cart",
+                "axios.js:3:1 axios GET /v1/plain",
+                "beacon.js:1:1 beacon POST /v1/seen",
+                "client.js:1:1 client PATCH /v1/profile/{}",
+                "consts.js:3:1 fetch GET https://api.shop.example/v1/items",
+                "consts.js:4:24 fetch GET -",
+                "event-source.js:1:1 event-source GET /v1/events",
+                "fetch.js:1:1 fetch PUT /v1/a",
+                "fetch.js:2:1 fetch GET /v1/b/{}",
+                "fetch.js:3:1 fetch - /v1/c",
+                "fetch.js:4:1 fetch GET /v1/d",
+                "jquery.js:1:1 jquery PUT /v1/save",
+                "jquery.js:2:1 jquery GET /v1/list",
+                "jquery.js:3:1 jquery POST /v1/post",
+                "websocket.js:1:1 websocket - wss://live.shop.example/v1/feed",
+                "xhr.js:1:1 xhr POST /v1/upload",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_that_finds_more_calls_than_are_kept_is_cut_and_says_so() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, tree) = with_tree(dir.path(), &[("a.js", "")])?;
+        let line = |n: usize| {
+            let at = |column: usize| rmcp::serde_json::json!({"start": {"line": n, "column": column}, "byteOffset": {"start": 0}});
+            let url = rmcp::serde_json::json!({"text": "\"/v1/x\"", "range": at(6)});
+            let matched = rmcp::serde_json::json!({"ruleId": "fetch", "file": "src/a.js", "range": at(0), "metaVariables": {"single": {"URL": url}}});
+            matched.to_string()
+        };
+        let printed: Vec<String> = (0..=CodeFacts::MAX_CALLS).map(line).collect();
+        let tool = ToolRef {
+            id: AST_GREP.id.into(),
+            version: "0.51.3, rules 0".into(),
+        };
+        let inputs = BTreeSet::from([tree]);
+        let stored = record(
+            &store,
+            &AST_GREP,
+            tool.clone(),
+            inputs.clone(),
+            printed.join("\n").as_bytes(),
+            Wrote::new(),
+        );
+        let output = stored.map_err(|r| r.to_string())?;
+        let facts = CodeFacts::read(&store.evidence(&output)?.ok_or("not stored")?)?;
+        let most = CodeFacts::MAX_CALLS;
+        assert_eq!(
+            (facts.calls().len(), facts.found()),
+            (most, most as u64 + 1)
+        );
+        let reply = crate::tools::made(&store, &output).map_err(|r| r.to_string())?;
+        let cut = format!(
+            "\nthe search found {} calls; the first {most} by module and line are kept\n",
+            most + 1
+        );
+        assert!(reply.contains(&cut), "{reply}");
+        // A match outside the tree, from a rule the server does not run, or that is not
+        // JSON, and nothing is kept.
+        let refused = |printed: &str| {
+            let parsed = ast_grep_output(&store, &tool, &inputs, printed.as_bytes(), Wrote::new());
+            parsed.err().map(|r| r.message)
+        };
+        let all = [
+            refused(&line(0).replace("src/a.js", "src/b.js")),
+            refused(&line(0).replace("src/a.js", "a.js")),
+            refused(&line(0).replace("\"fetch\"", "\"eval\"")),
+            refused(&line(0).replace("\"URL\"", "\"URI\"")),
+            refused("not json"),
+        ];
+        assert!(all.iter().all(Option::is_some), "{all:?}");
+        // Only the tool makes code facts.
+        let given = crate::tools::add_evidence(&store, EvidenceKind::CodeFacts, "facts.json");
+        assert_eq!(given.err().map(|r| r.code), Some("evidence_made_by_tool"));
         Ok(())
     }
 

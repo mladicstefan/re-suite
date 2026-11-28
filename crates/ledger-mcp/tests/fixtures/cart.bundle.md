@@ -17,6 +17,9 @@ const BASE = "https://api.shop.example/v1";
 export function getCart(user) {
   return fetch(BASE + "/cart/" + user, { credentials: "include" }).then((r) => r.json());
 }
+export function placeOrder(cart) {
+  return fetch(BASE + "/orders", { method: "POST", body: JSON.stringify(cart) });
+}
 
 // 642: src/money.js
 export const money = (cents) => (cents / 100).toFixed(2) + " €";

@@ -84,11 +84,16 @@ Every new `ClaimKind` variant needs all four, in the same change:
   names (its exchanges, or its scripts' sources) is copied in beside it, each under
   its id. Only the session is the recorded input: it names the rest by hash. A
   session that names evidence the ledger lacks is refused before anything starts.
+  Or one source tree (`Reads::Tree`): its modules are written under `src/` at their
+  module paths, so the file names a tool prints are module paths, and only the tree
+  is the recorded input.
   Add what a tool reads as a `Reads` case, never as a branch for one tool. A file
   is named by its id and the adapter's `named` suffix (`.js` for Wakaru, which
   names a script that is no bundle after its input).
 - A tool's reported version changes whenever its output could. A wrapper of our own
   says its own version next to its library's (`reading` in `tools/fingerprint`).
+  Text of ours given in the arguments, such as ast-grep's rule set
+  (`tools/ast-grep/calls.yml`, an adapter's `rules`), has its hash in the version.
 - Every run is confined by `ledger_os::confined`, and the runner has no other way
   to start a program. On Linux that is bubblewrap, found by `LEDGER_TOOL_BWRAP`:
   the tool sees the Nix store read-only, its directory, an empty `/tmp` of 64 MiB,

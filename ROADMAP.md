@@ -62,7 +62,7 @@ section 9).
 | Web capture | Chromium over the DevTools Protocol; mitmproxy for other clients | Only for a person at a terminal who approves the hosts |
 | Minified JavaScript | Source maps, Wakaru, webcrack | Wakaru splits a script into modules, with the bytes each came from. Source maps and webcrack not yet |
 | Technology fingerprints | Wappalyzer rules on saved captures; retire.js on script contents | Phase 2W |
-| Searching code | ast-grep | Phase 2W |
+| Searching code | ast-grep, with a fixed rule set (`tools/ast-grep/calls.yml`) | Finds the calls in recovered code that name an address; a change to the rules is a new tool version. A pattern from the agent is not taken |
 | Second lifter | P-code through pypcode | Phase 5, for cross-checking |
 | Solver | Bitwuzla or Z3 | Phase 5, small scope first |
 | Proof certificates | Lean 4, bit-level lemmas only | Phase 6, optional |
@@ -493,8 +493,26 @@ The playbooks:
       fetches it. Library code is set aside by the playbook's advice, not by
       the server. Storing a tree costs about four disk flushes per module
       (3.3 s for 105 modules on this disk); the writes could share commits
-- [ ] **4. Find the API in the code.** Endpoints, GraphQL documents and
-      secrets the scripts name, and which of them no capture shows
+- [x] **4. Find the API in the code.** The addresses the scripts call, and
+      which of them no capture shows.
+      Built: ast-grep with a fixed rule set (`tools/ast-grep/calls.yml`:
+      `fetch`, `XMLHttpRequest`'s `open`, `WebSocket`, `EventSource`,
+      `sendBeacon`, axios, jQuery, and a verb with an address on any other
+      client) over a source tree's modules, written at their paths;
+      `code_facts` with each call's module, line, column, rule, method where
+      stated, and address as written and as a template; a `const` at the top
+      of a module is read as its text unless the module binds the name again.
+      The reply lists the addresses no request of the sessions that loaded the
+      script shows. `names_endpoint`, checked on the facts with the session.
+      On the 105 modules of the trial: 12 calls in 0.44 s, 2 read as templates.
+      Open: an address built from another module's `const`, from
+      `location.origin`, or through a helper such as `new URL(path, base)`; a
+      relative address other than `/path` is read against the script's
+      address, where the browser reads it against the page's; GraphQL
+      documents in the code (playbook 8); TypeScript and JSX modules, since
+      the rules are JavaScript's. Out of scope here: a pattern the agent
+      supplies (agents search the laid-out files with their own tools), and
+      secrets the code holds, such as API keys
 - [ ] **5. Map the API from traffic.** `ask` lists endpoints no claim
       covers; an endpoint can be scoped by content type and by a body
       field; held claims export as OpenAPI, each statement marked with

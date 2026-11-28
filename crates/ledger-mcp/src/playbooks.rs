@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use ledger_core::{EvidenceId, EvidenceKind, Ledger};
 use ledger_store::Store;
 
-use crate::runner::FINGERPRINT;
+use crate::runner::{AST_GREP, FINGERPRINT};
 use crate::tools::{Rejection, recovered, reject, session};
 
 struct Playbook {
@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 3] = [
+static PLAYBOOKS: [Playbook; 4] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -45,6 +45,13 @@ static PLAYBOOKS: [Playbook; 3] = [
         why: "a session holds a script that no source tree was recovered from",
         text: include_str!("../../../playbooks/web/3-recover-source.md"),
     },
+    Playbook {
+        id: "api-in-code",
+        title: "4. Find the API in the code",
+        applies: holds_an_unsearched_tree,
+        why: "the ledger holds a source tree that no code search has read",
+        text: include_str!("../../../playbooks/web/4-api-in-code.md"),
+    },
 ];
 
 fn holds_no_session(_: &Store, ledger: &Ledger) -> bool {
@@ -52,17 +59,36 @@ fn holds_no_session(_: &Store, ledger: &Ledger) -> bool {
 }
 
 fn holds_an_unread_session(_: &Store, ledger: &Ledger) -> bool {
-    let fingerprinted = |facts| {
-        let run = ledger.derivation_of(facts);
-        run.filter(|(tool, _)| tool.id == FINGERPRINT.id)
+    holds_unread(
+        ledger,
+        EvidenceKind::Session,
+        FINGERPRINT.id,
+        EvidenceKind::TechnologyFacts,
+    )
+}
+
+fn holds_an_unsearched_tree(_: &Store, ledger: &Ledger) -> bool {
+    holds_unread(
+        ledger,
+        EvidenceKind::SourceTree,
+        AST_GREP.id,
+        EvidenceKind::CodeFacts,
+    )
+}
+
+/// Whether the ledger holds evidence of kind `read` that the tool `by` has not made
+/// evidence of kind `made` from.
+fn holds_unread(ledger: &Ledger, read: EvidenceKind, by: &str, made: EvidenceKind) -> bool {
+    let ran = |output| {
+        ledger
+            .derivation_of(output)
+            .filter(|(tool, _)| tool.id == by)
     };
-    let read: BTreeSet<&EvidenceId> = (ledger.evidence_of(EvidenceKind::TechnologyFacts))
-        .filter_map(fingerprinted)
+    let inputs: BTreeSet<&EvidenceId> = (ledger.evidence_of(made))
+        .filter_map(ran)
         .flat_map(|(_, inputs)| inputs)
         .collect();
-    ledger
-        .evidence_of(EvidenceKind::Session)
-        .any(|session| !read.contains(session))
+    ledger.evidence_of(read).any(|e| !inputs.contains(e))
 }
 
 /// A session whose record does not read counts too: listing its scripts says why.

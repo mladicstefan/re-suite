@@ -74,6 +74,5 @@ Recover the script with Wakaru meanwhile.
 
 ## What to do next
 
-- Find the endpoints, GraphQL documents and keys the code names (playbook 4). It is
-  not written yet: until it is, search the files yourself and say what you found.
+- Find the addresses the code calls, and which of them no capture shows (playbook 4).
 - `ask about=playbooks` lists what applies now.

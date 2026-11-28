@@ -12,12 +12,13 @@ use std::time::Duration;
 use ledger_checkers::{
     CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, har_exchanges, is_about,
 };
+use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::session::{Script, SourceMap};
 use ledger_core::source_tree::Split;
 use ledger_core::{
-    BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CoreError, Endpoint, Event,
-    EvidenceId, EvidenceKind, HttpExchange, HttpRequest, HttpResponse, Ledger, Session, SourceTree,
-    Status, TechnologyFacts, Verdict, admit,
+    BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CodeFacts, CoreError, Endpoint,
+    Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, HttpResponse, Ledger, Session,
+    SourceTree, Status, TechnologyFacts, Verdict, admit,
 };
 use ledger_store::{Snapshot, Store, StoreError};
 use schemars::JsonSchema;
@@ -35,6 +36,8 @@ const SENTENCE: usize = 160;
 const LISTED: usize = 5;
 /// Differences from a refuted claim listed before the rest are counted.
 const SHOWN: usize = 3;
+/// Addresses no capture shows that the reply to code facts lists before it counts the rest.
+const UNCAPTURED: usize = 10;
 const CHECK_LIMIT: Duration = Duration::from_secs(5);
 /// Largest HAR file `add_evidence` reads. A HAR file records a whole browser session,
 /// many exchanges each within [`MAX_PARSED_EVIDENCE`], so it may be larger than any
@@ -146,7 +149,7 @@ impl From<CheckError> for Rejection {
                 "evidence_not_applicable",
                 id,
                 format!("It is {what}, which the claim says nothing about."),
-                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, or an analysis that recovered its caller.",
+                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, or code facts with the session that loaded their script.",
             ),
             CheckError::TooLarge(id, size, max) => reject(
                 "evidence_too_large",
@@ -927,6 +930,13 @@ pub fn made(store: &Store, output: &EvidenceId) -> Result<String, Rejection> {
             })?;
             body.push_str(&laid_out(store, output, &tree)?);
         }
+        Some(EvidenceKind::CodeFacts) => {
+            let facts = CodeFacts::read(&stored()?).map_err(|why| {
+                let next = "Tell the human: the stored record no longer reads.";
+                reject("evidence_malformed", output, format!("{why}."), next)
+            })?;
+            body.push_str(&searched(store, &facts)?);
+        }
         _ => {}
     }
     Ok(stamp(&store.snapshot(), &body))
@@ -972,6 +982,78 @@ fn laid_out(store: &Store, id: &EvidenceId, tree: &SourceTree) -> Result<String,
         dir.display(),
         largest.join(", ")
     ))
+}
+
+/// How many calls the facts hold and to how many addresses, then the addresses that
+/// no request shows of the sessions that loaded the script, most specific first.
+fn searched(store: &Store, facts: &CodeFacts) -> Result<String, Rejection> {
+    let sessions: Vec<EvidenceId> = (store.snapshot().ledger)
+        .evidence_of(EvidenceKind::Session)
+        .cloned()
+        .collect();
+    let (mut script, mut requests) = (None, Vec::new());
+    for id in &sessions {
+        // A session that does not read shows nothing.
+        let Ok(record) = session(store, id) else {
+            continue;
+        };
+        let Some(loaded) = (record.scripts().iter()).find(|s| s.source == *facts.script()) else {
+            continue;
+        };
+        script.get_or_insert_with(|| loaded.address.as_str().to_owned());
+        for sent in record.exchanges() {
+            let exchange = store.evidence(&sent.exchange)?;
+            let exchange = exchange
+                .and_then(|bytes| rmcp::serde_json::from_slice::<HttpExchange>(&bytes).ok());
+            requests.extend(exchange.map(|e| e.request));
+        }
+    }
+    let address = script.as_deref().unwrap_or_default();
+    let (calls, found) = (facts.calls(), facts.found());
+    let read = calls.iter().filter(|c| c.template.is_some()).count();
+    let distinct = named_in(facts, address).len();
+    let mut out = format!(
+        "\ncalls {}, read as a template {read}, distinct addresses {distinct}",
+        calls.len()
+    );
+    if found > calls.len() as u64 {
+        let _ = write!(
+            out,
+            "\nthe search found {found} calls; the first {} by module and line are kept",
+            calls.len()
+        );
+    }
+    match &script {
+        Some(at) => {
+            let _ = write!(
+                out,
+                "\ncompared with requests {}, of the sessions that loaded it from {}",
+                requests.len(),
+                shown(at)
+            );
+        }
+        None => out
+            .push_str("\nno session in this ledger loaded this script, so no capture is compared"),
+    }
+    let requests: Vec<&HttpRequest> = requests.iter().collect();
+    let left = uncaptured(facts, address, &requests);
+    if left.is_empty() {
+        out.push_str("\nevery address read as a template is in a capture");
+        return Ok(out);
+    }
+    let _ = write!(out, "\nno capture shows {} of {distinct}:", left.len());
+    for named in left.iter().take(UNCAPTURED) {
+        let first = named.calls.first().map_or_else(String::new, |c| c.at());
+        let more = match named.calls.len().saturating_sub(1) {
+            0 => String::new(),
+            more => format!(" and {more} more calls"),
+        };
+        let _ = write!(out, "\n{}  {first}{more}", named.shown());
+    }
+    if let Some(more) = left.len().checked_sub(UNCAPTURED).filter(|n| *n > 0) {
+        let _ = write!(out, "\nand {more} more");
+    }
+    Ok(out)
 }
 
 /// The tree recovered from each script, by any tool at any version.
@@ -1214,6 +1296,10 @@ pub fn add_evidence(store: &Store, kind: EvidenceKind, path: &str) -> Result<Str
         EvidenceKind::SourceTree => Some((
             "A source tree is made only by the wakaru tool, from a script in this ledger.",
             "Nothing was recorded. Call add_evidence kind=source_tree tool=wakaru inputs=[<script id>].",
+        )),
+        EvidenceKind::CodeFacts => Some((
+            "Code facts are made only by the ast-grep tool, from a source tree in this ledger.",
+            "Nothing was recorded. Call add_evidence kind=code_facts tool=ast-grep inputs=[<tree id>].",
         )),
         _ => None,
     };
