@@ -3,7 +3,7 @@ source: crates/ledger-core/src/session.rs
 expression: "refused.join(\"\\n\")"
 ---
 a capture file starts with a `session` line
-a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`
+a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`, `module`
 a capture file starts with a `session` line
 line 2: a second `session` line
 line 2: a request to tracker.example, which was not approved

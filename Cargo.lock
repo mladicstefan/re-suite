@@ -1037,6 +1037,7 @@ dependencies = [
 name = "ledger-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "hex",
  "insta",

@@ -1,14 +1,16 @@
 //! A browser session as the ledger keeps it: every exchange in the order its request
-//! was sent, the calls that sent it, and the scripts the pages parsed.
+//! was sent, the calls that sent it, and the scripts and WebAssembly modules the pages
+//! parsed.
 //!
 //! A capture tool hands a session over as a capture file of JSON lines: a `session`
-//! line first, then one line per exchange and one per script, each with the exchange
-//! or the script's source written out. [`Session::from_capture`] reads that file into
+//! line first, then one line per exchange, script, socket and module, each with the
+//! exchange, the script's source, the socket or the module's bytes written out. [`Session::from_capture`] reads that file into
 //! the record and the evidence the record names by id.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
+use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +152,17 @@ pub struct Script<S = EvidenceId> {
     pub source: S,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_map: Option<SourceMap>,
+}
+
+/// One WebAssembly module a page compiled, or one a proxy saw served as
+/// `application/wasm`: in a [`Session`] its bytes are the id of their `artifact`
+/// evidence, in a capture file the bytes in base64.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Module<B = EvidenceId> {
+    /// Where the page fetched it from, or the browser's `wasm://` name for one it
+    /// compiled from bytes it held.
+    pub address: Address,
+    pub bytes: B,
 }
 
 /// Which way a message on a socket went: sent by the page, or received from the server.
@@ -363,6 +376,7 @@ pub enum CaptureLine {
     Exchange(Sent<HttpExchange>),
     Script(Script<String>),
     Socket(Socket),
+    Module(Module<String>),
 }
 
 /// Evidence format for `EvidenceKind::Session`. The exchanges, the scripts' sources and
@@ -379,6 +393,9 @@ pub struct Session {
     /// Left out when empty, so a session from before sockets keeps its id.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     sockets: BTreeSet<EvidenceId>,
+    /// Left out when empty, so a session from before modules keeps its id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    modules: BTreeSet<Module>,
     /// The pages the exchanges were sent for, read from them, never stored.
     #[serde(skip)]
     pages: BTreeSet<Address>,
@@ -392,6 +409,8 @@ struct Parts {
     scripts: BTreeSet<Script>,
     #[serde(default)]
     sockets: BTreeSet<EvidenceId>,
+    #[serde(default)]
+    modules: BTreeSet<Module>,
 }
 
 impl TryFrom<Parts> for Session {
@@ -402,6 +421,7 @@ impl TryFrom<Parts> for Session {
             exchanges,
             scripts,
             sockets,
+            modules,
         } = parts;
         if let Some(host) = header.approved.intersection(&header.blocked).next() {
             return Err(format!("{host} is both approved and blocked"));
@@ -418,6 +438,7 @@ impl TryFrom<Parts> for Session {
             exchanges,
             scripts,
             sockets,
+            modules,
             pages,
         })
     }
@@ -435,6 +456,8 @@ pub struct Captured {
     pub sources: Vec<Vec<u8>>,
     /// Each socket as `socket` evidence, in the file's order.
     pub sockets: Vec<Vec<u8>>,
+    /// Each module's bytes as `artifact` evidence, in the file's order.
+    pub modules: Vec<Vec<u8>>,
 }
 
 impl Session {
@@ -464,6 +487,12 @@ impl Session {
     #[must_use]
     pub const fn sockets(&self) -> &BTreeSet<EvidenceId> {
         &self.sockets
+    }
+
+    /// Every WebAssembly module the pages compiled.
+    #[must_use]
+    pub const fn modules(&self) -> &BTreeSet<Module> {
+        &self.modules
     }
 
     /// The sources of the scripts parsed from `address`, each once, in id order.
@@ -515,13 +544,15 @@ impl Session {
     }
 
     /// Every piece of evidence the record names, with the kind it is stored as: each
-    /// exchange as `http_exchange`, each script's source as `artifact`, each socket as `socket`.
+    /// exchange as `http_exchange`, each script's source and each module as `artifact`,
+    /// each socket as `socket`.
     pub fn named(&self) -> impl Iterator<Item = (&EvidenceId, EvidenceKind)> {
         let exchanges =
             (self.exchanges.iter()).map(|sent| (&sent.exchange, EvidenceKind::HttpExchange));
         let sources = (self.scripts.iter()).map(|script| (&script.source, EvidenceKind::Artifact));
         let sockets = (self.sockets.iter()).map(|socket| (socket, EvidenceKind::Socket));
-        exchanges.chain(sources).chain(sockets)
+        let modules = (self.modules.iter()).map(|module| (&module.bytes, EvidenceKind::Artifact));
+        exchanges.chain(sources).chain(sockets).chain(modules)
     }
 
     /// A stored record.
@@ -550,19 +581,7 @@ impl Session {
                 Self::MAX_CAPTURE
             ));
         }
-        let mut lines = (bytes.split(|b| *b == b'\n').zip(1_usize..))
-            .filter(|(line, _)| !line.trim_ascii().is_empty())
-            .map(|(line, n)| {
-                // Each line is read on its own, so serde's "line 1" would mislead.
-                let read = serde_json::from_slice::<CaptureLine>(line).map_err(|why| {
-                    let text = why.to_string();
-                    let what = text
-                        .rsplit_once(" at line ")
-                        .map_or(&*text, |(what, _)| what);
-                    format!("line {n}, column {}: {what}", why.column())
-                });
-                (n, read)
-            });
+        let mut lines = capture_lines(bytes);
         let header = match lines.next() {
             Some((_, Ok(CaptureLine::Session(header)))) => header,
             Some((_, Err(why))) => {
@@ -575,6 +594,7 @@ impl Session {
         let (mut exchanges, mut sent) = (Vec::new(), Vec::new());
         let (mut sources, mut scripts) = (Vec::new(), BTreeSet::new());
         let (mut sockets, mut socket_ids) = (Vec::new(), BTreeSet::new());
+        let (mut compiled, mut modules) = (Vec::new(), BTreeSet::new());
         for (n, line) in lines {
             match line? {
                 CaptureLine::Session(_) => {
@@ -622,6 +642,12 @@ impl Session {
                     socket_ids.insert(EvidenceId::of(&bytes));
                     sockets.push(bytes);
                 }
+                CaptureLine::Module(module) => {
+                    let (module, bytes) =
+                        decoded(module).map_err(|why| format!("line {n}: {why}"))?;
+                    modules.insert(module);
+                    compiled.push(bytes);
+                }
             }
         }
         sent.sort_by_key(|sent| sent.at);
@@ -630,6 +656,7 @@ impl Session {
             exchanges: sent,
             scripts,
             sockets: socket_ids,
+            modules,
         })?;
         let record = serde_json::to_vec(&session).map_err(|why| why.to_string())?;
         if record.len() > Self::MAX {
@@ -642,8 +669,37 @@ impl Session {
             exchanges,
             sources,
             sockets,
+            modules: compiled,
         })
     }
+}
+
+/// Each line of a capture file that is not blank, read, with its number counted from 1.
+fn capture_lines(bytes: &[u8]) -> impl Iterator<Item = (usize, Result<CaptureLine, String>)> {
+    (bytes.split(|b| *b == b'\n').zip(1_usize..))
+        .filter(|(line, _)| !line.trim_ascii().is_empty())
+        .map(|(line, n)| {
+            // Each line is read on its own, so serde's "line 1" would mislead.
+            let read = serde_json::from_slice::<CaptureLine>(line).map_err(|why| {
+                let text = why.to_string();
+                let what = text
+                    .rsplit_once(" at line ")
+                    .map_or(&*text, |(what, _)| what);
+                format!("line {n}, column {}: {what}", why.column())
+            });
+            (n, read)
+        })
+}
+
+/// A module of a capture file as the session names it, and its bytes.
+fn decoded(module: Module<String>) -> Result<(Module, Vec<u8>), String> {
+    let bytes = (base64::engine::general_purpose::STANDARD.decode(module.bytes))
+        .map_err(|why| format!("a module's bytes are not base64: {why}"))?;
+    let named = Module {
+        address: module.address,
+        bytes: EvidenceId::of(&bytes),
+    };
+    Ok((named, bytes))
 }
 
 /// A socket of a capture file as it is stored: on an approved host, within [`Socket::MAX`].
@@ -743,6 +799,11 @@ mod tests {
         assert_eq!(session.scripts(), &BTreeSet::from([script]));
         assert_eq!(captured.sources, [source]);
         assert_eq!(Session::read(&captured.record)?, captured.session);
+        // A session with no module is the record it was before modules were kept.
+        assert_eq!(
+            EvidenceId::of(&captured.record).as_str(),
+            "6304fc83e9de89a0be0e4dc750f8af9ade6d5682926bed24c24c1b613609f164"
+        );
         Ok(())
     }
 
@@ -796,9 +857,58 @@ mod tests {
     fn a_session_from_before_sockets_reads_as_the_same_bytes() -> Result<(), String> {
         let before = r#"{"tool":{"id":"chromium","version":"158.0"},"approved":["shop.example"],"blocked":[],"exchanges":[{"exchange":"ab","at":0,"page":"https://shop.example/","stack":[]}],"scripts":[]}"#;
         let session = Session::read(before.as_bytes())?;
-        assert!(session.sockets().is_empty());
+        // Nor any module: a session from before modules were kept is the same bytes too.
+        assert!(session.sockets().is_empty() && session.modules().is_empty());
         let again = serde_json::to_string(&session).map_err(|e| e.to_string())?;
         assert_eq!(again, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_module_s_bytes_are_kept_once_as_evidence_the_session_names() -> Result<(), String> {
+        // The first eight bytes of every module: the magic and version 1.
+        let bytes = b"\0asm\x01\0\0\0";
+        let module = |address: &str| {
+            format!(r#"{{"module": {{"address": "{address}", "bytes": "AGFzbQEAAAA="}}}}"#)
+        };
+        let at = "https://shop.example/pricing.wasm";
+        let file = format!(
+            "{}\n{}\n{}\n{}\n",
+            CAPTURE.trim_end(),
+            module(at),
+            module(at),
+            module("wasm://wasm/1a2b3c4d")
+        );
+        let captured = Session::from_capture(file.as_bytes())?;
+        let id = EvidenceId::of(bytes);
+        let named = |address: &str| {
+            Ok::<_, String>(Module {
+                address: Address::new(address)?,
+                bytes: id.clone(),
+            })
+        };
+        let modules = BTreeSet::from([named(at)?, named("wasm://wasm/1a2b3c4d")?]);
+        assert_eq!(captured.session.modules(), &modules);
+        assert!(captured.modules.iter().all(|m| m == bytes));
+        assert!(captured.session.scripts().iter().all(|s| s.source != id));
+        let artifacts: Vec<&EvidenceId> = (captured.session.named())
+            .filter(|(_, kind)| *kind == EvidenceKind::Artifact)
+            .map(|(id, _)| id)
+            .collect();
+        assert!(artifacts.contains(&&id), "{artifacts:?}");
+        assert_eq!(Session::read(&captured.record)?, captured.session);
+        let broken = format!(
+            "{}\n{}\n",
+            CAPTURE.trim_end(),
+            module(at).replace("AGFz", "*Fz")
+        );
+        let refused = Session::from_capture(broken.as_bytes()).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|why| why.starts_with("line 7: a module's bytes are not base64")),
+            "{refused:?}"
+        );
         Ok(())
     }
 

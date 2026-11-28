@@ -145,7 +145,7 @@ Every new `ClaimKind` variant needs all four, in the same change:
   one run at a time per tool.
 - An adapter reads a fixed number of inputs of one kind, or one session
   (`Reads::Session`): then the evidence of the kind it asks for that the session
-  names (its exchanges, or its scripts' sources) is copied in beside it, each under
+  names (its exchanges, or its scripts' sources and modules' bytes) is copied in beside it, each under
   its id. Only the session is the recorded input: it names the rest by hash. A
   session that names evidence the ledger lacks is refused before anything starts.
   Or one source tree (`Reads::Tree`): its modules are written under `src/` at their

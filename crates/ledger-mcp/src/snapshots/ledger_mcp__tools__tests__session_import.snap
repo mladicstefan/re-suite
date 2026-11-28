@@ -4,14 +4,14 @@ expression: log
 ---
 add_evidence kind=session
 seq 6
-imported a session by chromium 158.0: exchanges 3, scripts 1, sockets 1, new pieces of evidence 6
+imported a session by chromium 158.0: exchanges 3, scripts 1, sockets 1, WebAssembly modules 0, new pieces of evidence 6
 approved hosts: shop.example
 blocked hosts: tracker.example; nothing was sent to them. Only the person can approve one, by capturing again
 evidence 89646dff6c08
 
 add it again
 seq 6
-imported a session by chromium 158.0: exchanges 3, scripts 1, sockets 1, new pieces of evidence 0
+imported a session by chromium 158.0: exchanges 3, scripts 1, sockets 1, WebAssembly modules 0, new pieces of evidence 0
 approved hosts: shop.example
 blocked hosts: tracker.example; nothing was sent to them. Only the person can approve one, by capturing again
 evidence 89646dff6c08
@@ -22,7 +22,7 @@ evidence 7e3507778945  200  GET https://shop.example/api/cart
 end
 
 a HAR file given as a session
-REJECTED evidence_malformed [path]: It is not a capture file: a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.
+REJECTED evidence_malformed [path]: It is not a capture file: a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`, `module`. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.
 
 a request to a host nobody approved
 REJECTED evidence_malformed [path]: It is not a capture file: line 5: a request to elsewhere.example, which was not approved. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.

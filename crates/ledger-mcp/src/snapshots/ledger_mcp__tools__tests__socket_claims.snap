@@ -4,7 +4,7 @@ expression: log
 ---
 ask about=evidence subject=<session>
 seq 6
-session 4ff5d947ddf7: scripts 1, sockets 2
+session 4ff5d947ddf7: scripts 1, sockets 2, WebAssembly modules 0
 socket 61af96b6c4f7  wss://chat.example/presence  2 messages
 script c0a15c523724  69 bytes  https://chat.example/app.js  no tree yet
 socket ca7d9d497f8f  wss://chat.example/live  12 messages

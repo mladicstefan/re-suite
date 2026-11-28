@@ -18,7 +18,7 @@ use ledger_checkers::{
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::flow;
-use ledger_core::session::{Direction, Frame, Place, Script, Sent, Socket, SourceMap};
+use ledger_core::session::{Direction, Frame, Module, Place, Script, Sent, Socket, SourceMap};
 use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
@@ -2416,9 +2416,28 @@ fn shown(address: &str) -> &str {
         .map_or(address, |(at, _)| &address[..at])
 }
 
+/// What a session holds under one piece of evidence: the scripts parsed from a source,
+/// the WebAssembly modules compiled from those bytes, or a socket.
+enum Held<'s> {
+    Scripts(Vec<&'s Script>),
+    Modules(Vec<&'s Module>),
+    Socket,
+}
+
+/// The first address, and how many more there are.
+fn addresses<'a>(all: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = all.len().saturating_sub(1);
+    let first = all.map(shown).next().unwrap_or_default();
+    match more {
+        0 => first.to_owned(),
+        more => format!("{first} and {more} more addresses"),
+    }
+}
+
 /// One page of what the session `id` holds, one row per piece of evidence in id order:
 /// for a script, its size, the address it was parsed from, its source map, and the tree
-/// recovered from it; for a socket, its address and how many messages it kept.
+/// recovered from it; for a module, its size and address; for a socket, its address and
+/// how many messages it kept.
 fn scripts_of(
     store: &Store,
     snapshot: &Snapshot,
@@ -2434,70 +2453,77 @@ fn scripts_of(
             return Err(reject(
                 "evidence_not_a_session",
                 id,
-                "about=evidence with an id lists a session's scripts and sockets, or sums up a socket, and this is neither.",
+                "about=evidence with an id lists a session's scripts, modules and sockets, or sums up a socket, and this is neither.",
                 "Give a session's or a socket's id, or an endpoint such as `GET api.example.com/users/{id}`.",
             ));
         }
     }
     let record = session(store, session_id)?;
-    // `None` stands for a socket.
-    let mut held: BTreeMap<&EvidenceId, Option<Vec<&Script>>> = BTreeMap::new();
+    let mut held: BTreeMap<&EvidenceId, Held<'_>> = BTreeMap::new();
     for script in record.scripts() {
-        let row = held
-            .entry(&script.source)
-            .or_insert_with(|| Some(Vec::new()));
-        row.get_or_insert_default().push(script);
+        let row = (held.entry(&script.source)).or_insert_with(|| Held::Scripts(Vec::new()));
+        if let Held::Scripts(scripts) = row {
+            scripts.push(script);
+        }
     }
-    held.extend(record.sockets().iter().map(|socket| (socket, None)));
+    for module in record.modules() {
+        let row = (held.entry(&module.bytes)).or_insert_with(|| Held::Modules(Vec::new()));
+        if let Held::Modules(modules) = row {
+            modules.push(module);
+        }
+    }
+    held.extend(record.sockets().iter().map(|socket| (socket, Held::Socket)));
     let cursor = (after.map(|text| only(ledger.evidence_starting(text), text, unknown_evidence)))
         .transpose()?;
     let trees = recovered(ledger);
+    let modules = held
+        .values()
+        .filter(|h| matches!(h, Held::Modules(_)))
+        .count();
     let mut out = format!(
-        "session {}: scripts {}, sockets {}\n",
+        "session {}: scripts {}, sockets {}, WebAssembly modules {modules}\n",
         short(session_id.as_str()),
-        held.len() - record.sockets().len(),
+        held.len() - record.sockets().len() - modules,
         record.sockets().len()
     );
     let mut rows = (held.iter()).filter(|(source, _)| cursor.is_none_or(|c| *source > &c));
     let mut last = None;
-    for (source, scripts) in rows.by_ref().take(PAGE) {
+    for (source, held) in rows.by_ref().take(PAGE) {
         last = Some(source);
-        let Some(scripts) = scripts else {
-            let socket = stored_socket(store, source)?;
-            let _ = writeln!(
-                out,
-                "socket {}  {}  {} messages",
-                short(source.as_str()),
-                shown(socket.address.as_str()),
-                socket.messages.len()
-            );
-            continue;
+        let id = short(source.as_str());
+        let size = || -> Result<String, Rejection> {
+            let stored = store.evidence(source)?;
+            Ok(stored.map_or_else(|| "missing".into(), |s| format!("{} bytes", s.len())))
         };
-        let size = store
-            .evidence(source)?
-            .map_or_else(|| "missing".into(), |s| format!("{} bytes", s.len()));
-        let address = scripts.first().map_or("", |s| shown(s.address.as_str()));
-        let more = match scripts.len().saturating_sub(1) {
-            0 => String::new(),
-            more => format!(" and {more} more addresses"),
-        };
-        let tree = trees.get(source).map_or_else(
-            || "no tree yet".into(),
-            |t| format!("tree {}", short(t.as_str())),
-        );
-        let map = match scripts.iter().find_map(|s| s.source_map.as_ref()) {
-            None => String::new(),
-            Some(SourceMap::Inline) => "; source map inline, which nothing reads yet".into(),
-            Some(SourceMap::At(at)) => format!(
-                "; source map at {}, which only the person can get, by capturing that address",
-                shown(at)
-            ),
-        };
-        let _ = writeln!(
-            out,
-            "script {}  {size}  {address}{more}  {tree}{map}",
-            short(source.as_str())
-        );
+        match held {
+            Held::Socket => {
+                let socket = stored_socket(store, source)?;
+                let (address, count) = (shown(socket.address.as_str()), socket.messages.len());
+                let _ = writeln!(out, "socket {id}  {address}  {count} messages");
+            }
+            Held::Modules(modules) => {
+                let address = addresses(modules.iter().map(|m| m.address.as_str()));
+                let _ = writeln!(out, "module {id}  {}  {address}", size()?);
+            }
+            Held::Scripts(scripts) => {
+                let address = addresses(scripts.iter().map(|s| s.address.as_str()));
+                let tree = trees.get(source).map_or_else(
+                    || "no tree yet".into(),
+                    |t| format!("tree {}", short(t.as_str())),
+                );
+                let map = match scripts.iter().find_map(|s| s.source_map.as_ref()) {
+                    None => String::new(),
+                    Some(SourceMap::Inline) => {
+                        "; source map inline, which nothing reads yet".into()
+                    }
+                    Some(SourceMap::At(at)) => format!(
+                        "; source map at {}, which only the person can get, by capturing that address",
+                        shown(at)
+                    ),
+                };
+                let _ = writeln!(out, "script {id}  {}  {address}  {tree}{map}", size()?);
+            }
+        }
     }
     match (last, rows.next()) {
         (Some(last), Some(_)) => {
@@ -2661,8 +2687,8 @@ fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
     for exchange in &captured.exchanges {
         store.add_evidence(EvidenceKind::HttpExchange, exchange)?;
     }
-    for source in &captured.sources {
-        store.add_evidence(EvidenceKind::Artifact, source)?;
+    for bytes in captured.sources.iter().chain(&captured.modules) {
+        store.add_evidence(EvidenceKind::Artifact, bytes)?;
     }
     for socket in &captured.sockets {
         store.add_evidence(EvidenceKind::Socket, socket)?;
@@ -2679,13 +2705,14 @@ fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
         ),
     };
     let body = format!(
-        "imported a session by {} {}: exchanges {}, scripts {}, sockets {}, new pieces of evidence {}\n\
+        "imported a session by {} {}: exchanges {}, scripts {}, sockets {}, WebAssembly modules {}, new pieces of evidence {}\n\
          approved hosts: {}\nblocked hosts: {blocked}\nevidence {}",
         header.tool.id,
         header.tool.version,
         session.exchanges().len(),
         session.scripts().len(),
         session.sockets().len(),
+        session.modules().len(),
         after.seq - before,
         list(&header.approved),
         short(id.as_str()),
@@ -4348,6 +4375,57 @@ mod tests {
         );
         insta::assert_snapshot!("session_import", log);
         assert!(!log.contains("s3cret"), "a query string was echoed");
+        Ok(())
+    }
+
+    /// A session written by hand whose page compiles `pricing.wasm`.
+    const PRICED: &str = include_str!("../tests/fixtures/priced.session");
+    /// The module, built from `pricing.wat` beside it.
+    const PRICING: &[u8] = include_bytes!("../tests/fixtures/pricing.wasm");
+
+    #[test]
+    fn a_session_s_modules_are_stored_and_listed_next_to_its_scripts() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let file = dir.path().join("priced.session");
+        std::fs::write(&file, PRICED)?;
+        let path = file.to_str().ok_or("path")?;
+        let added = add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        assert!(
+            added.contains(", scripts 1, sockets 0, WebAssembly modules 1, "),
+            "{added}"
+        );
+        let module = EvidenceId::of(PRICING);
+        let ledger = &store.snapshot().ledger;
+        assert_eq!(ledger.evidence_kind(&module), Some(EvidenceKind::Artifact));
+        let stored = store.evidence(&module)?.ok_or("no module")?;
+        assert_eq!(&stored[..], PRICING);
+        let session = named(&store, &added)?;
+        let listed = ask(&store, About::Evidence, None, Some(session.as_str()), None);
+        let listed = listed.map_err(|r| r.to_string())?;
+        let script = Session::read(&store.evidence(&session)?.ok_or("no record")?)?;
+        let script = &script.scripts().first().ok_or("no script")?.source;
+        let rows = [
+            format!(
+                "module {}  283 bytes  https://shop.example/pricing.wasm",
+                short(module.as_str())
+            ),
+            format!(
+                "script {}  146 bytes  https://shop.example/  no tree yet",
+                short(script.as_str())
+            ),
+        ];
+        let header = format!(
+            "session {}: scripts 1, sockets 0, WebAssembly modules 1",
+            short(session.as_str())
+        );
+        // One row per piece of evidence, in id order.
+        let mut lines: Vec<&str> = listed.lines().skip(1).collect();
+        assert_eq!(lines.remove(0), header, "{listed}");
+        assert_eq!(lines.pop(), Some("end"), "{listed}");
+        let mut sorted = rows.clone();
+        sorted.sort_unstable_by_key(|row| row.split(' ').nth(1).map(str::to_owned));
+        assert_eq!(lines, sorted, "{listed}");
         Ok(())
     }
 

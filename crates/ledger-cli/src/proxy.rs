@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use ledger_core::session::{self, Address, CaptureLine, Script, Sent, SourceMap};
+use ledger_core::session::{self, Address, CaptureLine, Module, Script, Sent, SourceMap};
 use ledger_core::{Body, Header, HttpExchange, Session, ToolRef};
 use serde::Deserialize;
 
@@ -168,12 +168,13 @@ pub fn capture(
         ),
     };
     Ok(format!(
-        "wrote {}: {} exchanges and {} scripts in {:.0?}{report}\n\
+        "wrote {}: {} exchanges, {} scripts and {} WebAssembly modules in {:.0?}{report}\n\
          blocked hosts: {blocked}\n\
          give it to the agent as `session` evidence",
         args.out.display(),
         captured.session.exchanges().len(),
         captured.session.scripts().len(),
+        captured.session.modules().len(),
         started.elapsed(),
     ))
 }
@@ -373,6 +374,7 @@ struct Recorder {
     /// Each exchange with when it was sent, in seconds on the clock.
     exchanges: Vec<(f64, Sent<HttpExchange>)>,
     scripts: BTreeSet<Script<String>>,
+    modules: BTreeSet<Module<String>>,
     /// Bytes of the file and of its record held so far, and the most each may hold.
     held: (usize, usize),
     budget: (usize, usize),
@@ -390,6 +392,7 @@ impl Recorder {
             blocked: BTreeSet::new(),
             exchanges: Vec::new(),
             scripts: BTreeSet::new(),
+            modules: BTreeSet::new(),
             held: (0, 0),
             budget: (BUDGET, Session::MAX / 4 * 3),
             left_out: 0,
@@ -397,8 +400,8 @@ impl Recorder {
         }
     }
 
-    /// Keeps an exchange on an approved host, with its script if it fetched one, when
-    /// both fit.
+    /// Keeps an exchange on an approved host, with the script or the WebAssembly module
+    /// it fetched, if any, when both fit.
     fn keep(&mut self, at: f64, exchange: HttpExchange) -> anyhow::Result<()> {
         let url = exchange.request.url.clone();
         let (host, _) = ledger_core::url_host_and_path(&url);
@@ -420,6 +423,17 @@ impl Recorder {
                 source_map: source_map(&response.headers, source),
             })
         });
+        // A proxy sees a module fetched, not compiled: one served as WebAssembly is kept.
+        let module = (exchange.response.as_ref()).and_then(|response| {
+            let media = ledger_core::media_type(response)?;
+            match &response.body {
+                Some(Body::Base64(bytes)) if media == "application/wasm" => Some(Module {
+                    address: page.clone(),
+                    bytes: bytes.clone(),
+                }),
+                _ => None,
+            }
+        });
         // A proxy sees no page: each request is for itself, as a page's own is.
         let sent = Sent {
             exchange,
@@ -432,6 +446,10 @@ impl Recorder {
             held.0 += size(script)?;
             held.1 += size(&script.address)? + size(&script.source_map)? + ENTRY;
         }
+        if let Some(module) = &module {
+            held.0 += size(module)?;
+            held.1 += size(&module.address)? + ENTRY;
+        }
         if self.held.0 + held.0 > self.budget.0 || self.held.1 + held.1 > self.budget.1 {
             self.left_out += 1;
             return Ok(());
@@ -439,6 +457,7 @@ impl Recorder {
         self.held = (self.held.0 + held.0, self.held.1 + held.1);
         self.exchanges.push((at, sent));
         self.scripts.extend(script);
+        self.modules.extend(module);
         Ok(())
     }
 
@@ -453,7 +472,7 @@ impl Recorder {
     }
 
     /// The capture file: the session line, every exchange in the order it was sent,
-    /// then every script.
+    /// then every script and every module.
     fn file(self) -> anyhow::Result<Vec<u8>> {
         let Some(tool) = self.tool else {
             bail!(
@@ -477,7 +496,8 @@ impl Recorder {
         });
         let lines = std::iter::once(CaptureLine::Session(header))
             .chain(exchanges)
-            .chain(self.scripts.into_iter().map(CaptureLine::Script));
+            .chain(self.scripts.into_iter().map(CaptureLine::Script))
+            .chain(self.modules.into_iter().map(CaptureLine::Module));
         let mut file = Vec::new();
         for line in lines {
             serde_json::to_writer(&mut file, &line)?;
@@ -634,6 +654,39 @@ mod tests {
             .collect();
         assert_eq!(at, [0, 2000]);
         assert_eq!(captured.session.scripts().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_response_served_as_webassembly_is_kept_as_a_module_of_the_session() -> anyhow::Result<()> {
+        let mut recorder = Recorder::new(BTreeSet::from(["shop.example".to_owned()]));
+        recorder.tool = Some(ToolRef {
+            id: "mitmproxy".into(),
+            version: "1".into(),
+        });
+        let served = |url: &str, kind: &str| -> anyhow::Result<HttpExchange> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "request": {"method": "GET", "url": url},
+                "response": {
+                    "status": 200,
+                    "headers": [{"name": "Content-Type", "value": kind}],
+                    "body": {"base64": "AGFzbQEAAAA="},
+                },
+            }))?)
+        };
+        let at = "https://shop.example/pricing.wasm";
+        recorder.keep(1.0, served(at, "application/wasm")?)?;
+        // The same bytes served as anything else are no module.
+        recorder.keep(
+            2.0,
+            served("https://shop.example/blob", "application/octet-stream")?,
+        )?;
+        let captured = Session::from_capture(&recorder.file()?).map_err(anyhow::Error::msg)?;
+        let modules: Vec<(&str, &EvidenceId)> = (captured.session.modules().iter())
+            .map(|m| (m.address.as_str(), &m.bytes))
+            .collect();
+        assert_eq!(modules, [(at, &EvidenceId::of(b"\0asm\x01\0\0\0"))]);
+        assert_eq!(captured.session.exchanges().len(), 2);
         Ok(())
     }
 

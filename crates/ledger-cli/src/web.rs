@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
 use ledger_core::session::{
-    self, Address, CaptureLine, Direction, Frame, Message, Script, Sent, Socket, SourceMap,
+    self, Address, CaptureLine, Direction, Frame, Message, Module, Script, Sent, Socket, SourceMap,
 };
 use ledger_core::{Body, Header, HttpExchange, HttpRequest, HttpResponse, Session, ToolRef};
 use serde::Deserialize;
@@ -143,13 +143,14 @@ pub fn capture(
         ),
     };
     Ok(format!(
-        "wrote {}: {} exchanges, {} scripts and {} sockets in {:.0?}{unsettled}{report}\n\
+        "wrote {}: {} exchanges, {} scripts, {} sockets and {} WebAssembly modules in {:.0?}{unsettled}{report}\n\
          blocked hosts: {blocked}\n\
          give it to the agent as `session` evidence",
         args.out.display(),
         captured.session.exchanges().len(),
         captured.session.scripts().len(),
         captured.session.sockets().len(),
+        captured.session.modules().len(),
         started.elapsed(),
     ))
 }
@@ -200,6 +201,8 @@ enum Pending {
     Answer,
     Body(String),
     Source(Address, Option<SourceMap>),
+    /// A WebAssembly module's bytes.
+    Module(Address),
     /// The page's requests are held for approval from now on.
     Fence(String),
 }
@@ -210,6 +213,7 @@ struct Recorder {
     blocked: BTreeSet<String>,
     requests: BTreeMap<String, Request>,
     scripts: BTreeSet<Script<String>>,
+    modules: BTreeSet<Module<String>>,
     pending: BTreeMap<u64, Pending>,
     answers: BTreeMap<u64, Option<Value>>,
     /// When the browser last said anything.
@@ -235,6 +239,7 @@ impl Recorder {
             blocked: BTreeSet::new(),
             requests: BTreeMap::new(),
             scripts: BTreeSet::new(),
+            modules: BTreeSet::new(),
             pending: BTreeMap::new(),
             answers: BTreeMap::new(),
             last: Instant::now(),
@@ -464,6 +469,8 @@ impl Recorder {
             #[serde(default)]
             base64_encoded: bool,
             script_source: Option<String>,
+            /// A WebAssembly module's bytes, in base64.
+            bytecode: Option<String>,
         }
         // A command can fail: the page has gone, or the browser kept no body for it.
         let Some(Ok(content)) = result.map(serde_json::from_value::<Content>) else {
@@ -503,6 +510,16 @@ impl Recorder {
                     source,
                     source_map,
                 });
+            }
+            (
+                Pending::Module(address),
+                Content {
+                    bytecode: Some(bytes),
+                    ..
+                },
+            ) => {
+                self.held += bytes.len();
+                self.modules.insert(Module { address, bytes });
             }
             _ => {}
         }
@@ -678,7 +695,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// Asks for the source of a script that has an address, at once: the page may go.
+    /// Asks for the source of a script that has an address, or a WebAssembly module's
+    /// bytes, at once: the page may go.
     fn parsed(
         &mut self,
         browser: &mut Browser,
@@ -697,10 +715,15 @@ impl Recorder {
             Some(map) if map.starts_with("data:") => Some(SourceMap::Inline),
             Some(map) => Some(SourceMap::At(map.to_owned())),
         };
+        // A module has no source text: the browser gives its bytes instead.
+        let pending = if parsed.script_language.as_deref() == Some("WebAssembly") {
+            Pending::Module(address)
+        } else {
+            Pending::Source(address, source_map)
+        };
         let params = json!({"scriptId": parsed.script_id});
         let id = browser.send(Some(session), "Debugger.getScriptSource", params)?;
-        self.pending
-            .insert(id, Pending::Source(address, source_map));
+        self.pending.insert(id, pending);
         Ok(())
     }
 
@@ -717,7 +740,7 @@ impl Recorder {
     }
 
     /// The capture file: the session line, every exchange on an approved host in the
-    /// order it was sent, then every script.
+    /// order it was sent, then every script, socket and module.
     fn file(self, tool: ToolRef) -> anyhow::Result<Vec<u8>> {
         let mut hops: Vec<(f64, Sent<HttpExchange>)> = Vec::new();
         for request in self.requests.into_values() {
@@ -789,7 +812,8 @@ impl Recorder {
         let lines = std::iter::once(CaptureLine::Session(header))
             .chain(exchanges)
             .chain(self.scripts.into_iter().map(CaptureLine::Script))
-            .chain(sockets);
+            .chain(sockets)
+            .chain(self.modules.into_iter().map(CaptureLine::Module));
         let mut file = Vec::new();
         for line in lines {
             serde_json::to_writer(&mut file, &line)?;
@@ -998,6 +1022,7 @@ struct Parsed {
     url: String,
     #[serde(rename = "sourceMapURL")]
     source_map_url: Option<String>,
+    script_language: Option<String>,
 }
 
 #[cfg(test)]
@@ -1067,7 +1092,7 @@ mod tests {
         connections: Arc<AtomicUsize>,
     }
 
-    fn serve(pages: Vec<(&'static str, &'static str, String)>) -> std::io::Result<Site> {
+    fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>) -> std::io::Result<Site> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let site = Site {
             port: listener.local_addr()?.port(),
@@ -1088,7 +1113,7 @@ mod tests {
 
     fn answer(
         stream: &TcpStream,
-        pages: &[(&str, &str, String)],
+        pages: &[(&str, &str, Vec<u8>)],
         asked: &Mutex<Vec<String>>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream);
@@ -1104,8 +1129,8 @@ mod tests {
             .unwrap_or_default()
             .to_owned();
         let found = pages.iter().find(|(at, ..)| *at == path);
-        let (status, kind, body) = found.map_or(("404 Not Found", "text/plain", ""), |page| {
-            ("200 OK", page.1, page.2.as_str())
+        let (status, kind, body) = found.map_or(("404 Not Found", "text/plain", &[][..]), |page| {
+            ("200 OK", page.1, page.2.as_slice())
         });
         asked
             .lock()
@@ -1113,9 +1138,10 @@ mod tests {
             .push(path);
         write!(
             &mut &*stream,
-            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
-        )
+        )?;
+        (&mut &*stream).write_all(body)
     }
 
     /// A WebSocket server on a loopback address. It counts every connection made to it,
@@ -1167,7 +1193,7 @@ mod tests {
         let chromium = std::env::var_os(CHROMIUM).with_context(|| {
             format!("`{CHROMIUM}` is not set: run the tests inside `nix develop`")
         })?;
-        let site = serve(vec![("/", "text/html", page)])?;
+        let site = serve(vec![("/", "text/html", page.into())])?;
         let shop = format!("127.0.0.1:{}", site.port);
         let dir = tempfile::tempdir()?;
         let args = Args {
@@ -1210,7 +1236,7 @@ socket.onopen = () => {{
 </script></body></html>"#
         );
         let (shop, told, captured) = capture_page(page, std::slice::from_ref(&chat))?;
-        assert!(told.contains("and 1 sockets"), "{told}");
+        assert!(told.contains(", 1 sockets and "), "{told}");
         let [stored] = captured.sockets.as_slice() else {
             anyhow::bail!("{} sockets", captured.sockets.len());
         };
@@ -1310,7 +1336,7 @@ socket.onopen = () => {{
         );
         assert_eq!(captured.session.header().blocked, BTreeSet::from([a, b]));
         assert!(captured.sockets.is_empty() && captured.session.sockets().is_empty());
-        assert!(told.contains("and 0 sockets"), "{told}");
+        assert!(told.contains(", 0 sockets and "), "{told}");
         Ok(())
     }
 
@@ -1332,13 +1358,13 @@ load();
         let chromium = std::env::var_os(CHROMIUM).with_context(|| {
             format!("`{CHROMIUM}` is not set: run the tests inside `nix develop`")
         })?;
-        let elsewhere = serve(vec![("/pixel", "image/gif", String::new())])?;
+        let elsewhere = serve(vec![("/pixel", "image/gif", Vec::new())])?;
         let other = format!("127.0.0.1:{}", elsewhere.port);
         let app = APP.replace("ELSEWHERE", &other);
         let page = r#"<html><head><script src="/app.js"></script></head><body>shop</body></html>"#;
         let site = serve(vec![
             ("/", "text/html", page.into()),
-            ("/app.js", "text/javascript", app.clone()),
+            ("/app.js", "text/javascript", app.clone().into_bytes()),
             ("/api/items", "application/json", r#"{"items": []}"#.into()),
         ])?;
         let shop = format!("127.0.0.1:{}", site.port);
@@ -1424,6 +1450,67 @@ load();
         ));
         assert!(again.contains("exists already"), "{again}");
         assert_eq!(std::fs::read(&args.out)?, file);
+        Ok(())
+    }
+
+    /// The module the shop page compiles, built from `pricing.wat` beside it.
+    const PRICING: &[u8] = include_bytes!("../../ledger-mcp/tests/fixtures/pricing.wasm");
+
+    /// A page that compiles [`PRICING`] twice, gives it what it imports, and sends the
+    /// cart's total the module works out: the request shows the module ran.
+    const PRICED: &str = r#"<html><head><script>
+const env = {now: () => Date.now(), log: () => {}, memory: new WebAssembly.Memory({initial: 1})};
+const load = () => WebAssembly.instantiateStreaming(fetch("/pricing.wasm"), {env});
+load().then(load).then(({instance}) => fetch("/api/total?cents=" + instance.exports.total(2, 150)));
+</script></head><body>shop</body></html>"#;
+
+    #[test]
+    fn a_module_the_page_compiles_is_kept_once_as_its_bytes_and_not_as_a_script()
+    -> anyhow::Result<()> {
+        let chromium = std::env::var_os(CHROMIUM).with_context(|| {
+            format!("`{CHROMIUM}` is not set: run the tests inside `nix develop`")
+        })?;
+        let site = serve(vec![
+            ("/", "text/html", PRICED.into()),
+            ("/pricing.wasm", "application/wasm", PRICING.to_vec()),
+            ("/api/total?cents=300", "application/json", b"{}".to_vec()),
+        ])?;
+        let shop = format!("127.0.0.1:{}", site.port);
+        let dir = tempfile::tempdir()?;
+        let args = Args {
+            hosts: vec![shop.clone()],
+            headed: false,
+            out: dir.path().join("priced.session"),
+            addresses: vec![format!("http://{shop}/")],
+        };
+        let answer = Some(|_: &str| Ok(format!("{shop}\n")));
+        let told = capture(&args, answer, Some(chromium))?;
+        assert!(
+            told.contains(", 0 sockets and 1 WebAssembly modules in"),
+            "{told}"
+        );
+        let captured =
+            Session::from_capture(&std::fs::read(&args.out)?).map_err(anyhow::Error::msg)?;
+        let session = &captured.session;
+        let address = format!("http://{shop}/pricing.wasm");
+        let modules: Vec<(&str, &EvidenceId)> = (session.modules().iter())
+            .map(|m| (m.address.as_str(), &m.bytes))
+            .collect();
+        assert_eq!(modules, [(&*address, &EvidenceId::of(PRICING))]);
+        assert_eq!(captured.modules, [PRICING]);
+        let scripts: Vec<&str> = (session.scripts().iter())
+            .map(|s| s.address.as_str())
+            .collect();
+        assert_eq!(scripts, [format!("http://{shop}/")]);
+        // The module ran: the page sent what it worked out.
+        let exchanges: Vec<HttpExchange> = (captured.exchanges.iter())
+            .map(|bytes| serde_json::from_slice(bytes))
+            .collect::<Result<_, _>>()?;
+        let total = format!("http://{shop}/api/total?cents=300");
+        assert!(
+            exchanges.iter().any(|e| e.request.url == total),
+            "no total sent"
+        );
         Ok(())
     }
 }
