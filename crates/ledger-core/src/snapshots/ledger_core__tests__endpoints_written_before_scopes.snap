@@ -1,0 +1,86 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "read.join(\"\\n\")"
+---
+"DELETE api.shop.example/v1/cart/{id}": DELETE | api.shop.example | /v1/cart/{id} | ""
+"GET /": GET | - | / | ""
+"GET /admin": GET | - | /admin | ""
+"GET api.shop.example": refused
+"GET api.shop.example/v1/cart/{id}": GET | api.shop.example | /v1/cart/{id} | ""
+"GET API.shop.example/v1/cart/me": GET | API.shop.example | /v1/cart/me | ""
+"GET api.shop.example/v1/users/{id}": GET | api.shop.example | /v1/users/{id} | ""
+"GET code.example/repos/{name}": GET | code.example | /repos/{name} | ""
+"GET crates.io/api/v1/crates/{name}": GET | crates.io | /api/v1/crates/{name} | ""
+"GET crates.io/api/v1/crates/{name}?include": GET | crates.io | /api/v1/crates/{name} | "include"
+"GET docs.rs/crate/{name}": GET | docs.rs | /crate/{name} | ""
+"GET example.com/": GET | example.com | / | ""
+"GET game.example/api/v1/score/{player}": GET | game.example | /api/v1/score/{player} | ""
+"GET game.example/api/v1/shop": GET | game.example | /api/v1/shop | ""
+"GET game.example/api/v2/profile/{id}": GET | game.example | /api/v2/profile/{id} | ""
+"GET /{page}": GET | - | /{page} | ""
+"GET /?!_rsc": GET | - | / | "!_rsc"
+"GET /profile": GET | - | /profile | ""
+"GET /profile/{id}": GET | - | /profile/{id} | ""
+"GET /repos/{owner}/{repo}": GET | - | /repos/{owner}/{repo} | ""
+"GET /score": GET | - | /score | ""
+"GET /shop": GET | - | /shop | ""
+"GET shop.example/api/cart": GET | shop.example | /api/cart | ""
+"GET shop.example/static/js/cart/{}/total": GET | shop.example | /static/js/cart/{}/total | ""
+"GET shop.example/v1/search/{q}": GET | shop.example | /v1/search/{q} | ""
+"get /v1/cart": refused
+"GET /v1/cart": GET | - | /v1/cart | ""
+"GET /v1/cart?page": GET | - | /v1/cart | "page"
+"GET /v1/cart x": refused
+"GET /v1/forecast": GET | - | /v1/forecast | ""
+"GET /v1/forecast?!current": GET | - | /v1/forecast | "!current"
+"GET /v1/forecast?current": GET | - | /v1/forecast | "current"
+"GET /v1/forecast?!current&hourly=rain": GET | - | /v1/forecast | "!current&hourly=rain"
+"GET /v1/forecast?current=temperature_2m%2Cwind&latitude=52.52": GET | - | /v1/forecast | "current=temperature_2m%2Cwind&latitude=52.52"
+"GET /v1/forecast?current=temperature_2m,wind": GET | - | /v1/forecast | "current=temperature_2m,wind"
+"GET /v1/forecast?current=wind": GET | - | /v1/forecast | "current=wind"
+"GET /v1/other?current": GET | - | /v1/other | "current"
+"GET /v1/search/{query}": GET | - | /v1/search/{query} | ""
+"get /x": refused
+"GET  /x": refused
+"GET /x": GET | - | /x | ""
+"GET /x?!": refused
+"GET /x?": refused
+"GET /x?=1": refused
+"GET /x?!a=1": refused
+"GET /x?a=1&!b": GET | - | /x | "a=1&!b"
+"GET /x?a&&b": refused
+"GET /x#f": refused
+"GET api.example.com/users/{id}": GET | api.example.com | /users/{id} | ""
+"GET api.open-meteo.com/v1/forecast": GET | api.open-meteo.com | /v1/forecast | ""
+"GET /api/v1/crates/{name}": GET | - | /api/v1/crates/{name} | ""
+"GET pokeapi.co/api/v2/pokemon/{id}": GET | pokeapi.co | /api/v2/pokemon/{id} | ""
+"POST /api/score": POST | - | /api/score | ""
+"POST api.shop.example/v1/cart/{}": POST | api.shop.example | /v1/cart/{} | ""
+"POST api.shop.example/v1/orders": POST | api.shop.example | /v1/orders | ""
+"POST /api/v1/purchase": POST | - | /api/v1/purchase | ""
+"POST /api/v1/score": POST | - | /api/v1/score | ""
+"POST /api/v2/score": POST | - | /api/v2/score | ""
+"POST /api/v9/nowhere": POST | - | /api/v9/nowhere | ""
+"POST crates.io/api/v1/crates/{name}": POST | crates.io | /api/v1/crates/{name} | ""
+"POST crates.io/api/v1/crates/{name}?!include": POST | crates.io | /api/v1/crates/{name} | "!include"
+"POST crates.io/api/v1/crates/{name}?include=x": POST | crates.io | /api/v1/crates/{name} | "include=x"
+"POST /crates/{name}": POST | - | /crates/{name} | ""
+"POST game.example/api/v2/score": POST | game.example | /api/v2/score | ""
+"POST game.example/score": POST | game.example | /score | ""
+"POST /login": POST | - | /login | ""
+"POST /nowhere": POST | - | /nowhere | ""
+"POST /p": POST | - | /p | ""
+"POST /profile": POST | - | /profile | ""
+"POST /purchase": POST | - | /purchase | ""
+"POST /query": POST | - | /query | ""
+"POST /score": POST | - | /score | ""
+"POST search.example/1/indexes/{index}/query": POST | search.example | /1/indexes/{index}/query | ""
+"POST /session": POST | - | /session | ""
+"POST /v1/orders": POST | - | /v1/orders | ""
+"POST /x": POST | - | /x | ""
+"POST uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query": POST | uj5wyc0l7x-dsn.algolia.net | /1/indexes/Item_dev/query | ""
+"/api/v1/score": refused
+"GET": refused
+" /x": refused
+"GET /a b": refused
+"GET /x ": refused

@@ -14,8 +14,8 @@ use ledger_core::code_facts::{Named, fits, named_in, same_shape};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
-    MemoryLayout, NamesEndpoint, RequestSignature, ResponseSchema, Session, SigAlgorithm,
-    SigEncoding, SignedPart, TechnologyFacts, Verdict,
+    MemoryLayout, Mismatch, NamesEndpoint, RequestSignature, ResponseSchema, Session, SigAlgorithm,
+    SigEncoding, SignedPart, TechnologyFacts, Verdict, media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -546,32 +546,39 @@ fn http_exchange(bytes: &[u8]) -> Result<HttpExchange, String> {
     Ok(exchange)
 }
 
-/// Refuses captures the claim says nothing about: another endpoint, or for a
-/// response claim another status. Unrelated traffic must not be able to refute
+/// What a capture the claim says nothing about is: another endpoint, a response or
+/// a body outside the endpoint's scope, or for a response claim another status.
+/// `None` if the claim speaks about it. Unrelated traffic must not be able to refute
 /// a claim, or to make it look checked.
-fn about(
-    endpoint: &str,
-    other_status: impl Fn(Option<u16>) -> Option<String>,
-    evidence: Vec<Item<HttpExchange>>,
-) -> Result<Vec<Item<HttpExchange>>, CheckError> {
-    let endpoint = Endpoint::parse(endpoint).map_err(|e| CheckError::InvalidClaim(e.into()))?;
-    for item in &evidence {
-        let request = &item.data.request;
-        let got = item.data.response.as_ref().map(|r| r.status);
-        // The query string can hold keys and tokens, so it stays out of the message.
-        let line = request.url.split(['?', '#']).next().unwrap_or_default();
-        let what = if !endpoint.matches_path(&request.method, &request.url) {
-            format!("`{} {line}`", request.method)
-        } else if !endpoint.matches(&request.method, &request.url) {
-            "a request whose query string does not meet the endpoint's conditions".into()
-        } else if let Some(what) = other_status(got) {
-            what
-        } else {
-            continue;
-        };
-        return Err(CheckError::NotApplicable(item.id.clone(), what));
+fn not_about(endpoint: &Endpoint<'_>, scope: &Scope, exchange: &HttpExchange) -> Option<String> {
+    let request = &exchange.request;
+    let response = exchange.response.as_ref();
+    let mismatch = endpoint.mismatch(exchange);
+    match mismatch {
+        Some(Mismatch::Path) => {
+            // The query string can hold keys and tokens, so it stays out of the message.
+            let line = request.url.split(['?', '#']).next().unwrap_or_default();
+            return Some(format!("`{} {line}`", request.method));
+        }
+        Some(Mismatch::Query) => {
+            return Some(
+                "a request whose query string does not meet the endpoint's conditions".into(),
+            );
+        }
+        _ => {}
     }
-    Ok(evidence)
+    if let Some(what) = scope.excludes(response.map(|r| r.status)) {
+        return Some(what);
+    }
+    // The body can hold keys and tokens too; a media type is only a name.
+    match (mismatch?, response.and_then(media_type)) {
+        (Mismatch::Body, _) => {
+            Some("a request whose body does not meet the endpoint's body conditions".into())
+        }
+        (_, Some(media)) => Some(format!("a `{media}` response")),
+        (_, None) if response.is_none() => Some("a request with no response".into()),
+        (_, None) => Some("a response that names no media type".into()),
+    }
 }
 
 pub struct HeaderChecker;
@@ -1288,15 +1295,20 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
     }
 }
 
-/// Whether a captured exchange is one a claim speaks about: its endpoint, and the
-/// kind of response the claim covers. Never true for a claim about snapshots.
+/// The endpoint a web claim is about, as written; `None` for a claim about snapshots
+/// or binaries.
+#[must_use]
+pub fn endpoint_of(claim: &ClaimKind) -> Option<&str> {
+    scope(claim).map(|(endpoint, _)| endpoint)
+}
+
+/// Whether a captured exchange is one a claim speaks about: its endpoint with its
+/// scope, and the kind of response the claim covers. Never true for a claim about
+/// snapshots.
 #[must_use]
 pub fn is_about(claim: &ClaimKind, exchange: &HttpExchange) -> bool {
-    let request = &exchange.request;
-    let status = exchange.response.as_ref().map(|r| r.status);
     scope(claim).is_some_and(|(endpoint, scope)| {
-        Endpoint::parse(endpoint).is_ok_and(|e| e.matches(&request.method, &request.url))
-            && scope.excludes(status).is_none()
+        Endpoint::parse(endpoint).is_ok_and(|e| not_about(&e, &scope, exchange).is_none())
     })
 }
 
@@ -1308,13 +1320,18 @@ fn exchanges(
 ) -> Result<Vec<Item<HttpExchange>>, CheckError> {
     let (endpoint, scope) =
         scope(claim).ok_or_else(|| CheckError::InvalidClaim("not a web claim".into()))?;
-    let decoded = decode(
+    let endpoint = Endpoint::parse(endpoint).map_err(|e| CheckError::InvalidClaim(e.into()))?;
+    let items = decode(
         EvidenceKind::HttpExchange,
         MAX_PARSED_EVIDENCE,
         evidence,
         http_exchange,
-    );
-    decoded.and_then(|items| about(endpoint, |got| scope.excludes(got), items))
+    )?;
+    let outside = (items.iter()).find_map(|i| Some((i, not_about(&endpoint, &scope, &i.data)?)));
+    match outside {
+        Some((item, what)) => Err(CheckError::NotApplicable(item.id.clone(), what)),
+        None => Ok(items),
+    }
 }
 
 /// The parts of a HAR file that become evidence. Everything else in the file is ignored.
@@ -1986,6 +2003,94 @@ mod tests {
         // The query string, which can hold keys, is not echoed.
         if let Err(e) = about(&schema("POST /nowhere"), &serde)? {
             assert!(!e.to_string().contains("include"), "{e}");
+        }
+        Ok(())
+    }
+
+    /// Trial 5's pages and files, and two GraphQL operations at one address: a capture
+    /// outside an endpoint's scope is not about the claim, for the check and for `is_about`.
+    #[test]
+    fn captures_outside_an_endpoint_scope_are_refused() -> Result<(), CheckError> {
+        let id = ClaimId::of(b"c");
+        let verdict = |claim: &ClaimKind, captures: &[&HttpExchange]| {
+            let stored: Vec<Vec<u8>> = captures
+                .iter()
+                .map(|e| stored(e))
+                .collect::<Result<_, _>>()?;
+            let raw: Vec<Raw<'_>> = (stored.iter())
+                .map(|bytes| {
+                    (
+                        EvidenceId::of(bytes),
+                        EvidenceKind::HttpExchange,
+                        &bytes[..],
+                    )
+                })
+                .collect();
+            Ok::<_, CheckError>(check_claim(&id, claim, &raw, Duration::from_secs(5)))
+        };
+        let typed = |url: &str, media: &str| {
+            let mut e = exchange(url, ("a", "b"), "", 200, &serde_json::json!({}));
+            e.request.method = "GET".into();
+            if let Some(response) = &mut e.response {
+                response.headers.push(ledger_core::Header {
+                    name: "Content-Type".into(),
+                    value: media.into(),
+                });
+            }
+            e
+        };
+        let (about, logo) = (
+            typed("https://site.example/about", "text/html; charset=utf-8"),
+            typed("https://site.example/logo.png", "image/png"),
+        );
+        let pages = ClaimKind::StatusSet(ledger_core::StatusSet {
+            endpoint: "GET /{page} type=text/html".into(),
+            statuses: [200].into(),
+        });
+        assert!(is_about(&pages, &about) && !is_about(&pages, &logo));
+        assert!(matches!(
+            verdict(&pages, &[&about])?,
+            Ok(Verdict::Held { .. })
+        ));
+        let refused = verdict(&pages, &[&about, &logo])?;
+        assert!(
+            matches!(&refused, Err(CheckError::NotApplicable(_, what)) if what == "a `image/png` response"),
+            "{refused:?}"
+        );
+        let mut unanswered = about.clone();
+        unanswered.response = None;
+        assert!(!is_about(&pages, &unanswered));
+
+        let graphql = |operation: &str| {
+            let body = format!(
+                r#"{{"operationName": "{operation}", "variables": {{"token": "s3cret"}}}}"#
+            );
+            exchange(
+                "https://api.shop.example/graphql",
+                ("a", "b"),
+                &body,
+                200,
+                &serde_json::json!({"data": {}}),
+            )
+        };
+        let (get_cart, add_item) = (graphql("GetCart"), graphql("AddItem"));
+        let cart = ClaimKind::RequestBodySchema(ledger_core::RequestBodySchema {
+            endpoint: "POST api.shop.example/graphql body.operationName=GetCart".into(),
+            schema: serde_json::json!({"required": ["operationName"]}),
+        });
+        assert!(is_about(&cart, &get_cart) && !is_about(&cart, &add_item));
+        assert!(matches!(
+            verdict(&cart, &[&get_cart])?,
+            Ok(Verdict::Held { .. })
+        ));
+        match verdict(&cart, &[&add_item])? {
+            Err(CheckError::NotApplicable(_, what)) => {
+                assert!(
+                    what.contains("body conditions") && !what.contains("s3cret"),
+                    "{what}"
+                );
+            }
+            other => return Err(CheckError::InvalidClaim(format!("{other:?}"))),
         }
         Ok(())
     }

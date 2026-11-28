@@ -578,7 +578,11 @@ impl NamesEndpoint {
             Some((method, rest)) => (Some(method), rest),
             None => (None, self.endpoint.as_str()),
         };
-        Endpoint::parse(&format!("{} {rest}", method.unwrap_or("GET"))).ok()?;
+        let written = format!("{} {rest}", method.unwrap_or("GET"));
+        // Code facts say nothing about a response or a body, so a scope is refused.
+        if !Endpoint::parse(&written).ok()?.scope().is_empty() {
+            return None;
+        }
         let (host, path) = rest.split_at(rest.find('/')?);
         Some((method, (!host.is_empty()).then_some(host), path))
     }
@@ -596,7 +600,7 @@ impl NamesEndpoint {
         }
         if self.endpoint.contains('?') || self.parts().is_none() {
             return Err(String::from(
-                "a names_endpoint claim needs an endpoint written `[METHOD ][host]/path`, like `GET api.example.com/users/{id}`, with no query",
+                "a names_endpoint claim needs an endpoint written `[METHOD ][host]/path`, like `GET api.example.com/users/{id}`, with no query and no scope",
             ));
         }
         Ok(())
@@ -1387,7 +1391,7 @@ pub struct HttpExchange {
     pub response: Option<HttpResponse>,
 }
 
-/// What a web claim is about: `METHOD [host]/path[?conditions]`, where a path
+/// What a web claim is about: `METHOD [host]/path[?conditions][ scope]`, where a path
 /// segment written `{name}` stands for any one segment.
 /// `GET crates.io/api/v1/crates/{name}`, `POST /api/v1/score`.
 ///
@@ -1395,12 +1399,84 @@ pub struct HttpExchange {
 /// narrow the endpoint to requests whose query meets all of them: `name` (the
 /// parameter is present), `name=value` (it has this value) and `!name` (it is
 /// absent). `GET api.example.com/forecast?current&!hourly`.
+///
+/// The scope narrows it by what the request line does not show. Each part follows
+/// one space: `type=text/html` keeps the exchanges whose response has that media
+/// type, compared without its parameters and in any case, and `body.operationName=GetCart`
+/// keeps the requests whose body is JSON with that string at that top-level field,
+/// percent-decoded as a query value is. `GET /{page} type=text/html` is the pages
+/// and not the files; `POST /graphql body.operationName=GetCart` is one GraphQL
+/// operation.
+///
+/// The parts are written as `name=value`, as the query conditions are, but behind a
+/// space so that no query parameter can be mistaken for them: a site can name its own
+/// parameter `type`. No endpoint could hold a space before, so every endpoint
+/// written without a scope reads as it did and keeps its claims' ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint<'a> {
     method: &'a str,
     host: Option<&'a str>,
     path: &'a str,
     conditions: &'a str,
+    scope: &'a str,
+}
+
+/// One part of an endpoint's scope.
+enum Scope<'a> {
+    /// `type=text/html`: the response's media type.
+    MediaType(&'a str),
+    /// `body.name=value`: a top-level string field of a JSON request body, decoded.
+    Body(String, String),
+}
+
+impl<'a> Scope<'a> {
+    fn read(text: &'a str) -> Option<Self> {
+        if let Some(media) = text.strip_prefix("type=") {
+            let (kind, sub) = media.split_once('/')?;
+            // RFC 6838's restricted names: at most 127 characters on each side.
+            let name = |part: &str| {
+                (1..=127).contains(&part.len())
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"!$&-^_.+".contains(&b))
+            };
+            return (name(kind) && name(sub)).then_some(Self::MediaType(media));
+        }
+        let (name, value) = text.strip_prefix("body.")?.split_once('=')?;
+        let (name, value) = (percent_decode(name), percent_decode(value));
+        (!name.is_empty() && !value.is_empty() && !name.contains('.'))
+            .then_some(Self::Body(name, value))
+    }
+}
+
+/// The part of an endpoint a captured exchange does not meet, the first one as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mismatch {
+    Path,
+    Query,
+    MediaType,
+    Body,
+}
+
+/// The longest media type read: RFC 6838 allows 127 characters on each side of the `/`.
+pub const MAX_MEDIA_TYPE: usize = 255;
+
+/// The media type a response says its body has: its first `Content-Type` header up to
+/// any `;`, trimmed and in lower case. `None` without the header, or for a value
+/// that is empty or longer than [`MAX_MEDIA_TYPE`].
+#[must_use]
+pub fn media_type(response: &HttpResponse) -> Option<String> {
+    let header = (response.headers.iter()).find(|h| h.name.eq_ignore_ascii_case("content-type"))?;
+    let media = header.value.split(';').next().unwrap_or_default().trim();
+    (!media.is_empty() && media.len() <= MAX_MEDIA_TYPE).then(|| media.to_ascii_lowercase())
+}
+
+/// A request body's top-level fields, when it was captured as text and is a JSON object.
+fn json_fields(request: &HttpRequest) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match &request.body {
+        Some(Body::Text(text)) => serde_json::from_str(text).ok(),
+        _ => None,
+    }
 }
 
 /// A request URL's host and path, without scheme, query or fragment. A URL with
@@ -1453,25 +1529,37 @@ fn percent_decode(text: &str) -> String {
 impl<'a> Endpoint<'a> {
     /// # Errors
     /// The text is not a method, a space, and a path with an optional host in
-    /// front and optional query conditions behind.
+    /// front, optional query conditions behind, and an optional scope after a space.
     pub fn parse(text: &'a str) -> Result<Self, &'static str> {
         let shape =
             "an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`";
         let (method, rest) = text.split_once(' ').ok_or(shape)?;
-        let (rest, conditions) = match rest.split_once('?') {
-            Some((rest, conditions)) => (rest, Some(conditions)),
-            None => (rest, None),
+        let (target, scope) = rest.split_once(' ').unwrap_or((rest, ""));
+        let (target, conditions) = match target.split_once('?') {
+            Some((target, conditions)) => (target, Some(conditions)),
+            None => (target, None),
         };
-        let slash = rest.find('/').ok_or(shape)?;
-        let (host, path) = rest.split_at(slash);
+        let slash = target.find('/').ok_or(shape)?;
+        let (host, path) = target.split_at(slash);
         if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
             return Err(shape);
         }
-        if text.contains('#')
-            || rest.contains(' ')
-            || conditions.is_some_and(|c| c.contains([' ', '?']))
-        {
-            return Err("an endpoint has no spaces and no fragment");
+        if text.contains('#') || conditions.is_some_and(|c| c.contains('?')) {
+            return Err("an endpoint has no fragment, and one `?` before its query conditions");
+        }
+        let parts: Vec<Option<Scope<'_>>> = if rest.contains(' ') {
+            scope.split(' ').map(Scope::read).collect()
+        } else {
+            Vec::new()
+        };
+        let media = parts
+            .iter()
+            .flatten()
+            .filter(|p| matches!(p, Scope::MediaType(_)));
+        if parts.iter().any(Option::is_none) || media.count() > 1 {
+            return Err(
+                "after the path, each after one space, an endpoint takes one `type=text/html` for the response's media type and any number of `body.name=value` for a top-level string field of a JSON request body, like `GET /{page} type=text/html` or `POST /graphql body.operationName=GetCart`",
+            );
         }
         // `!name=value` is refused: "absent" is about a name, not about one of its values.
         let named = |condition: &str| match condition.strip_prefix('!') {
@@ -1486,6 +1574,7 @@ impl<'a> Endpoint<'a> {
             host: (!host.is_empty()).then_some(host),
             path,
             conditions: conditions.unwrap_or_default(),
+            scope,
         })
     }
 
@@ -1494,6 +1583,12 @@ impl<'a> Endpoint<'a> {
     #[must_use]
     pub const fn parts(&self) -> (&'a str, Option<&'a str>, &'a str, &'a str) {
         (self.method, self.host, self.path, self.conditions)
+    }
+
+    /// The scope as written, after the space that follows the path; empty if there is none.
+    #[must_use]
+    pub const fn scope(&self) -> &'a str {
+        self.scope
     }
 
     /// Whether a captured request has this endpoint's method, host and path,
@@ -1510,10 +1605,10 @@ impl<'a> Endpoint<'a> {
             })
     }
 
-    /// Whether a captured request belongs to this endpoint: [`Endpoint::matches_path`]
-    /// and every query condition.
+    /// Whether a captured request line belongs to this endpoint, scope aside:
+    /// [`Endpoint::matches_path`] and every query condition.
     #[must_use]
-    pub fn matches(&self, method: &str, url: &str) -> bool {
+    pub fn matches_line(&self, method: &str, url: &str) -> bool {
         let query = url.split('#').next().unwrap_or_default();
         let query = query.split_once('?').map_or("", |(_, q)| q);
         let pairs: Vec<(String, String)> = (query.split('&').filter(|p| !p.is_empty()))
@@ -1531,6 +1626,51 @@ impl<'a> Endpoint<'a> {
         };
         let conditions = self.conditions.split('&').filter(|c| !c.is_empty());
         self.matches_path(method, url) && conditions.into_iter().all(met)
+    }
+
+    /// Whether the endpoint's scope names a body field, which only the capture itself shows.
+    #[must_use]
+    pub fn reads_body(&self) -> bool {
+        self.scope.split(' ').any(|part| part.starts_with("body."))
+    }
+
+    /// The first part of this endpoint a captured exchange does not meet, or `None`
+    /// if the exchange belongs to it.
+    #[must_use]
+    pub fn mismatch(&self, exchange: &HttpExchange) -> Option<Mismatch> {
+        let request = &exchange.request;
+        if !self.matches_path(&request.method, &request.url) {
+            return Some(Mismatch::Path);
+        }
+        if !self.matches_line(&request.method, &request.url) {
+            return Some(Mismatch::Query);
+        }
+        let mut fields = None;
+        for part in self.scope.split(' ').filter_map(Scope::read) {
+            let (met, mismatch) = match part {
+                Scope::MediaType(want) => (
+                    (exchange.response.as_ref())
+                        .and_then(media_type)
+                        .is_some_and(|got| got.eq_ignore_ascii_case(want)),
+                    Mismatch::MediaType,
+                ),
+                Scope::Body(name, value) => {
+                    let fields = fields.get_or_insert_with(|| json_fields(request));
+                    let got = fields.as_ref().and_then(|f| f.get(&name)?.as_str());
+                    (got == Some(value.as_str()), Mismatch::Body)
+                }
+            };
+            if !met {
+                return Some(mismatch);
+            }
+        }
+        None
+    }
+
+    /// Whether a captured exchange belongs to this endpoint: its request line and its scope.
+    #[must_use]
+    pub fn matches(&self, exchange: &HttpExchange) -> bool {
+        self.mismatch(exchange).is_none()
     }
 }
 
@@ -2329,8 +2469,8 @@ mod tests {
         let callback = "/api/score?redirect=https://app.example/cb";
         assert_eq!(url_host_and_path(callback), ("", "/api/score"));
         let score = Endpoint::parse("POST /api/score")?;
-        assert!(score.matches("POST", callback));
-        assert!(!score.matches("POST", "/other?x=://a/api/score"));
+        assert!(score.matches_line("POST", callback));
+        assert!(!score.matches_line("POST", "/other?x=://a/api/score"));
         // A real scheme still gives a host.
         assert_eq!(
             url_host_and_path("https://app.example/cb?next=http://x/y"),
@@ -2342,24 +2482,25 @@ mod tests {
     #[test]
     fn endpoints_match_request_lines() -> Result<(), &'static str> {
         let crates = Endpoint::parse("GET crates.io/api/v1/crates/{name}")?;
-        assert!(crates.matches("GET", "https://crates.io/api/v1/crates/serde?include=x"));
-        assert!(crates.matches("get", "https://CRATES.IO/api/v1/crates/tokio#top"));
-        assert!(!crates.matches("POST", "https://crates.io/api/v1/crates/serde"));
-        assert!(!crates.matches("GET", "https://docs.rs/api/v1/crates/serde"));
-        assert!(!crates.matches("GET", "https://crates.io/api/v1/crates/serde/owners"));
-        assert!(!crates.matches("GET", "https://crates.io/api/v1/crates/"));
+        assert!(crates.matches_line("GET", "https://crates.io/api/v1/crates/serde?include=x"));
+        assert!(crates.matches_line("get", "https://CRATES.IO/api/v1/crates/tokio#top"));
+        assert!(!crates.matches_line("POST", "https://crates.io/api/v1/crates/serde"));
+        assert!(!crates.matches_line("GET", "https://docs.rs/api/v1/crates/serde"));
+        assert!(!crates.matches_line("GET", "https://crates.io/api/v1/crates/serde/owners"));
+        assert!(!crates.matches_line("GET", "https://crates.io/api/v1/crates/"));
         // Without a host the endpoint matches any host, and a server-side capture has only a path.
         let score = Endpoint::parse("POST /api/v1/score")?;
-        assert!(score.matches("POST", "/api/v1/score"));
-        assert!(score.matches("POST", "http://127.0.0.1:41943/api/v1/score"));
-        assert!(!score.matches("POST", "/api/v1/purchase"));
-        assert!(Endpoint::parse("GET example.com/")?.matches("GET", "https://example.com"));
+        assert!(score.matches_line("POST", "/api/v1/score"));
+        assert!(score.matches_line("POST", "http://127.0.0.1:41943/api/v1/score"));
+        assert!(!score.matches_line("POST", "/api/v1/purchase"));
+        assert!(Endpoint::parse("GET example.com/")?.matches_line("GET", "https://example.com"));
         // Query conditions narrow an endpoint; without them the query is ignored.
         let asked =
             "https://api.example.com/v1/forecast?latitude=52.52&current=temperature_2m%2Cwind";
         let plain = "https://api.example.com/v1/forecast?latitude=52.52&hourly=rain";
-        let met =
-            |endpoint: &'static str, url| Endpoint::parse(endpoint).map(|e| e.matches("GET", url));
+        let met = |endpoint: &'static str, url| {
+            Endpoint::parse(endpoint).map(|e| e.matches_line("GET", url))
+        };
         assert_eq!(met("GET /v1/forecast", asked), Ok(true));
         assert_eq!(met("GET /v1/forecast?current", asked), Ok(true));
         assert_eq!(met("GET /v1/forecast?current", plain), Ok(false));
@@ -2395,6 +2536,249 @@ mod tests {
             " /x",
         ] {
             assert!(Endpoint::parse(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    /// Every endpoint the tests, fixtures, trials and playbooks wrote before an endpoint
+    /// could name a media type or a body field, and how the grammar read each then. The
+    /// snapshot was taken with that grammar.
+    #[test]
+    fn endpoints_written_before_scopes_read_as_they_did() {
+        const WRITTEN: [&str; 82] = [
+            "DELETE api.shop.example/v1/cart/{id}",
+            "GET /",
+            "GET /admin",
+            "GET api.shop.example",
+            "GET api.shop.example/v1/cart/{id}",
+            "GET API.shop.example/v1/cart/me",
+            "GET api.shop.example/v1/users/{id}",
+            "GET code.example/repos/{name}",
+            "GET crates.io/api/v1/crates/{name}",
+            "GET crates.io/api/v1/crates/{name}?include",
+            "GET docs.rs/crate/{name}",
+            "GET example.com/",
+            "GET game.example/api/v1/score/{player}",
+            "GET game.example/api/v1/shop",
+            "GET game.example/api/v2/profile/{id}",
+            "GET /{page}",
+            "GET /?!_rsc",
+            "GET /profile",
+            "GET /profile/{id}",
+            "GET /repos/{owner}/{repo}",
+            "GET /score",
+            "GET /shop",
+            "GET shop.example/api/cart",
+            "GET shop.example/static/js/cart/{}/total",
+            "GET shop.example/v1/search/{q}",
+            "get /v1/cart",
+            "GET /v1/cart",
+            "GET /v1/cart?page",
+            "GET /v1/cart x",
+            "GET /v1/forecast",
+            "GET /v1/forecast?!current",
+            "GET /v1/forecast?current",
+            "GET /v1/forecast?!current&hourly=rain",
+            "GET /v1/forecast?current=temperature_2m%2Cwind&latitude=52.52",
+            "GET /v1/forecast?current=temperature_2m,wind",
+            "GET /v1/forecast?current=wind",
+            "GET /v1/other?current",
+            "GET /v1/search/{query}",
+            "get /x",
+            "GET  /x",
+            "GET /x",
+            "GET /x?!",
+            "GET /x?",
+            "GET /x?=1",
+            "GET /x?!a=1",
+            "GET /x?a=1&!b",
+            "GET /x?a&&b",
+            "GET /x#f",
+            "GET api.example.com/users/{id}",
+            "GET api.open-meteo.com/v1/forecast",
+            "GET /api/v1/crates/{name}",
+            "GET pokeapi.co/api/v2/pokemon/{id}",
+            "POST /api/score",
+            "POST api.shop.example/v1/cart/{}",
+            "POST api.shop.example/v1/orders",
+            "POST /api/v1/purchase",
+            "POST /api/v1/score",
+            "POST /api/v2/score",
+            "POST /api/v9/nowhere",
+            "POST crates.io/api/v1/crates/{name}",
+            "POST crates.io/api/v1/crates/{name}?!include",
+            "POST crates.io/api/v1/crates/{name}?include=x",
+            "POST /crates/{name}",
+            "POST game.example/api/v2/score",
+            "POST game.example/score",
+            "POST /login",
+            "POST /nowhere",
+            "POST /p",
+            "POST /profile",
+            "POST /purchase",
+            "POST /query",
+            "POST /score",
+            "POST search.example/1/indexes/{index}/query",
+            "POST /session",
+            "POST /v1/orders",
+            "POST /x",
+            "POST uj5wyc0l7x-dsn.algolia.net/1/indexes/Item_dev/query",
+            "/api/v1/score",
+            "GET",
+            " /x",
+            "GET /a b",
+            "GET /x ",
+        ];
+        let read = |text: &&str| match Endpoint::parse(text) {
+            Ok(endpoint) => {
+                let (method, host, path, conditions) = endpoint.parts();
+                let host = host.unwrap_or("-");
+                let scope = match endpoint.scope() {
+                    "" => String::new(),
+                    scope => format!(" | scope {scope:?}"),
+                };
+                format!("{text:?}: {method} | {host} | {path} | {conditions:?}{scope}")
+            }
+            Err(_) => format!("{text:?}: refused"),
+        };
+        let read: Vec<String> = WRITTEN.iter().map(read).collect();
+        insta::assert_snapshot!("endpoints_written_before_scopes", read.join("\n"));
+    }
+
+    fn captured(
+        method: &str,
+        url: &str,
+        body: Option<Body>,
+        content_type: Option<&str>,
+    ) -> HttpExchange {
+        HttpExchange {
+            request: HttpRequest {
+                method: method.into(),
+                url: url.into(),
+                headers: Vec::new(),
+                body,
+            },
+            response: Some(HttpResponse {
+                status: 200,
+                headers: (content_type.into_iter())
+                    .map(|value| Header {
+                        name: "Content-Type".into(),
+                        value: value.into(),
+                    })
+                    .collect(),
+                body: None,
+            }),
+        }
+    }
+
+    /// Trial 5: `GET /{page}` covered the logo and the icon as well as the pages.
+    #[test]
+    fn a_media_type_tells_pages_from_files() -> Result<(), &'static str> {
+        let pages = Endpoint::parse("GET /{page} type=text/html")?;
+        let get = |url, media| captured("GET", url, None, media);
+        assert!(pages.matches(&get("https://site.example/about", Some("text/html"))));
+        assert!(pages.matches(&get("/pricing", Some("Text/HTML; charset=utf-8"))));
+        assert_eq!(
+            pages.mismatch(&get("/logo.png", Some("image/png"))),
+            Some(Mismatch::MediaType)
+        );
+        assert_eq!(
+            pages.mismatch(&get("/favicon.ico", None)),
+            Some(Mismatch::MediaType)
+        );
+        let mut unanswered = get("/about", Some("text/html"));
+        unanswered.response = None;
+        assert_eq!(pages.mismatch(&unanswered), Some(Mismatch::MediaType));
+        // The request line is still read first, and a query condition still applies.
+        assert_eq!(
+            pages.mismatch(&get("/a/b", Some("text/html"))),
+            Some(Mismatch::Path)
+        );
+        let plain = Endpoint::parse("GET /?!_rsc type=text/html")?;
+        assert!(plain.matches(&get("/", Some("text/html"))));
+        assert_eq!(
+            plain.mismatch(&get("/?_rsc=1", Some("text/html"))),
+            Some(Mismatch::Query)
+        );
+        assert_eq!(
+            media_type(&HttpResponse {
+                status: 200,
+                headers: vec![Header {
+                    name: "content-type".into(),
+                    value: format!("text/{}", "x".repeat(MAX_MEDIA_TYPE)),
+                }],
+                body: None,
+            }),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_body_field_tells_two_graphql_operations_apart() -> Result<(), &'static str> {
+        let cart = Endpoint::parse("POST api.shop.example/graphql body.operationName=GetCart")?;
+        let add = Endpoint::parse("POST api.shop.example/graphql body.operationName=AddItem")?;
+        let url = "https://api.shop.example/graphql";
+        let post = |body: Option<Body>| captured("POST", url, body, Some("application/json"));
+        let text = |text: &str| Some(Body::Text(text.into()));
+        let get_cart = post(text(
+            r#"{"operationName": "GetCart", "query": "query GetCart { cart { id } }"}"#,
+        ));
+        let add_item = post(text(r#"{"operationName":"AddItem","variables":{"id":7}}"#));
+        assert!(cart.matches(&get_cart) && !cart.matches(&add_item));
+        assert!(add.matches(&add_item) && !add.matches(&get_cart));
+        assert_eq!(cart.mismatch(&add_item), Some(Mismatch::Body));
+        // A body that is not a JSON object, or not text, has no fields.
+        for body in [
+            text("operationName=GetCart"),
+            text(r#"[{"operationName": "GetCart"}]"#),
+            text(r#"{"operationName": "GetCart""#),
+            Some(Body::Base64("eyJvcGVyYXRpb25OYW1lIjoiR2V0Q2FydCJ9".into())),
+            None,
+        ] {
+            assert_eq!(cart.mismatch(&post(body)), Some(Mismatch::Body));
+        }
+        // Only a string at the top level counts, and every field named must match.
+        let rpc = Endpoint::parse("POST /rpc body.jsonrpc=2.0 body.method=eth_call")?;
+        let call = |body: &str| captured("POST", "/rpc", text(body), None);
+        assert!(rpc.matches(&call(
+            r#"{"jsonrpc": "2.0", "method": "eth_call", "id": 1}"#
+        )));
+        assert!(!rpc.matches(&call(r#"{"jsonrpc": 2.0, "method": "eth_call"}"#)));
+        assert!(!rpc.matches(&call(
+            r#"{"params": {"method": "eth_call"}, "jsonrpc": "2.0"}"#
+        )));
+        // Values are percent-decoded, as query values are.
+        let spaced = Endpoint::parse("POST /rpc body.method=get%20all")?;
+        assert!(spaced.matches(&call(r#"{"method": "get all"}"#)));
+        assert!(spaced.reads_body() && !Endpoint::parse("GET /x type=a/b")?.reads_body());
+        Ok(())
+    }
+
+    #[test]
+    fn a_scope_that_cannot_be_read_is_refused_with_the_right_form() -> Result<(), &'static str> {
+        let both = Endpoint::parse("GET /x?a type=text/html body.op=Q")?;
+        assert_eq!(both.parts(), ("GET", None, "/x", "a"));
+        assert_eq!(both.scope(), "type=text/html body.op=Q");
+        for bad in [
+            "GET /x type=html",
+            "GET /x type=text/html type=image/png",
+            "GET /x type=text/ht ml",
+            "GET /x body.=1",
+            "GET /x body.a=",
+            "GET /x body.a.b=1",
+            "GET /x body.a",
+            "GET /x content-type=text/html",
+            "GET /x  type=text/html",
+            "GET /x type=text/html ",
+        ] {
+            let why = Endpoint::parse(bad).map(|_| ()).err();
+            assert!(
+                why.is_some_and(
+                    |why| why.contains("`type=text/html`") && why.contains("`body.name=value`")
+                ),
+                "{bad}: {why:?}"
+            );
         }
         Ok(())
     }
@@ -3134,6 +3518,8 @@ mod tests {
             names(main, "GET /v1/cart?page"),
             names(main, "GET api.shop.example"),
             names(main, "GET /v1/cart x"),
+            names(main, "GET /v1/cart type=application/json"),
+            names(main, "/v1/cart body.op=Q"),
         ];
         for claim in refused {
             assert!(admit(claim.clone()).is_err(), "{claim:?}");

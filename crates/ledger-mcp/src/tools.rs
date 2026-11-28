@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ledger_checkers::{
-    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, har_exchanges, is_about,
+    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, endpoint_of, har_exchanges,
+    is_about,
 };
 use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::session::{Script, SourceMap};
@@ -20,7 +21,7 @@ use ledger_core::{
     Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, HttpResponse, Ledger, Session,
     SourceTree, Status, TechnologyFacts, Verdict, admit,
 };
-use ledger_store::{Snapshot, Store, StoreError};
+use ledger_store::{RequestLine, Snapshot, Store, StoreError};
 use schemars::JsonSchema;
 
 use crate::playbooks;
@@ -462,39 +463,30 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 }
 
 /// [`propose`] on every capture in the ledger that the claim is about: its endpoint
-/// and the responses it covers. The agent does not have to pick them out, and a
-/// capture of another status cannot get in by mistake. For claims about snapshots,
+/// with its scope, and the responses it covers. The agent does not have to pick them
+/// out, and a capture of another status cannot get in by mistake. For claims about snapshots,
 /// which are not indexed by what they show, it files the claim unchecked.
 ///
 /// # Errors
 /// As [`propose`].
 pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> {
     let mut about = Vec::new();
-    let mut cursor: Option<String> = None;
-    loop {
-        let chunk = store.http_evidence(cursor.as_deref(), 500)?;
-        for (id, line) in &chunk {
-            // The index holds the request line and status, which is all the scope needs.
-            let exchange = HttpExchange {
-                request: HttpRequest {
-                    method: line.method.clone(),
-                    url: line.url.clone(),
-                    headers: Vec::new(),
-                    body: None,
-                },
-                response: line.status.map(|status| HttpResponse {
-                    status,
-                    headers: Vec::new(),
-                    body: None,
-                }),
-            };
-            if is_about(&claim.kind, &exchange) {
-                about.push(id.clone());
+    // A claim about snapshots or binaries has no endpoint, and no capture is about it.
+    if let Some(endpoint) = endpoint_of(&claim.kind).and_then(|e| Endpoint::parse(e).ok()) {
+        let snapshot = store.snapshot();
+        let mut cursor: Option<String> = None;
+        loop {
+            let chunk = store.http_evidence(cursor.as_deref(), 500)?;
+            for (id, line) in &chunk {
+                let capture = capture_for(store, &snapshot.ledger, &endpoint, id, line)?;
+                if capture.is_some_and(|exchange| is_about(&claim.kind, &exchange)) {
+                    about.push(id.clone());
+                }
             }
-        }
-        match chunk.last() {
-            Some((id, _)) if chunk.len() == 500 => cursor = Some(id.clone()),
-            _ => break,
+            match chunk.last() {
+                Some((id, _)) if chunk.len() == 500 => cursor = Some(id.clone()),
+                _ => break,
+            }
         }
     }
     let found = about.len();
@@ -503,6 +495,49 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         out.push_str("\nno capture in this ledger is about this claim");
     }
     Ok(out)
+}
+
+/// An indexed capture as `endpoint` needs it to say whether the capture belongs to it:
+/// the request line and status the index holds, or, for an endpoint with a scope, the
+/// stored capture itself. `None` when the request line already rules it out.
+fn capture_for(
+    store: &Store,
+    ledger: &Ledger,
+    endpoint: &Endpoint<'_>,
+    id: &str,
+    line: &RequestLine,
+) -> Result<Option<HttpExchange>, Rejection> {
+    if !endpoint.matches_line(&line.method, &line.url) {
+        return Ok(None);
+    }
+    if endpoint.scope().is_empty() {
+        return Ok(Some(HttpExchange {
+            request: HttpRequest {
+                method: line.method.clone(),
+                url: line.url.clone(),
+                headers: Vec::new(),
+                body: None,
+            },
+            response: line.status.map(|status| HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: None,
+            }),
+        }));
+    }
+    let id = only(ledger.evidence_starting(id), id, unknown_evidence)?;
+    let bytes = store
+        .evidence(id)?
+        .ok_or_else(|| unknown_evidence(id.as_str()))?;
+    let exchange = rmcp::serde_json::from_slice(&bytes).map_err(|_| {
+        reject(
+            "evidence_malformed",
+            id,
+            "The file is not in the format its kind requires.",
+            "Tell the human: an indexed capture no longer reads.",
+        )
+    })?;
+    Ok(Some(exchange))
 }
 
 /// Which fixed question `ask` answers.
@@ -641,7 +676,8 @@ fn captures_of(
     let more = 'scan: loop {
         let chunk = store.http_evidence(cursor.as_deref(), 500)?;
         for (id, line) in &chunk {
-            if !parsed.matches(&line.method, &line.url) {
+            let capture = capture_for(store, ledger, &parsed, id, line)?;
+            if !capture.is_some_and(|exchange| parsed.matches(&exchange)) {
                 continue;
             }
             if shown == PAGE {
@@ -1585,6 +1621,11 @@ mod tests {
             rejected(propose(&store, signature("POST /score", &unknown_key), &[])),
             rejected(propose(&store, signature("POST /score", &not_a_key), &[])),
             rejected(propose(&store, signature("/score", &key), &[])),
+            rejected(propose(
+                &store,
+                signature("POST /score type=json", &key),
+                &[],
+            )),
             rejected(ask(&store, About::Claim, None, None, None)),
             rejected(ask(&store, About::Subject, None, None, None)),
             rejected(ask(&store, About::All, None, None, Some("0123abcd"))),
@@ -1723,6 +1764,89 @@ mod tests {
         );
         insta::assert_snapshot!("har_import", log);
         assert!(!log.contains("s3cret"), "a query string was echoed");
+        Ok(())
+    }
+
+    /// A HAR file of a site's pages and files, and of two GraphQL operations at one address.
+    fn pages_files_and_operations(
+        dir: &std::path::Path,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let entry = |method: &str, url: &str, media: &str, body: Option<&str>| {
+            let mut request =
+                rmcp::serde_json::json!({"method": method, "url": url, "headers": []});
+            if let Some(text) = body {
+                request["postData"] =
+                    rmcp::serde_json::json!({"mimeType": "application/json", "text": text});
+            }
+            rmcp::serde_json::json!({
+                "request": request,
+                "response": {"status": 200, "headers": [{"name": "content-type", "value": media}], "content": {"text": "{\"data\": {}}"}},
+            })
+        };
+        let operation = |name: &str, id: u8| {
+            format!(r#"{{"operationName": "{name}", "variables": {{"id": {id}}}}}"#)
+        };
+        let graphql = "https://api.shop.example/graphql";
+        let har = rmcp::serde_json::json!({"log": {"entries": [
+            entry("GET", "https://shop.example/about", "text/html; charset=utf-8", None),
+            entry("GET", "https://shop.example/pricing", "text/html", None),
+            entry("GET", "https://shop.example/logo.png", "image/png", None),
+            entry("GET", "https://shop.example/favicon.ico", "image/x-icon", None),
+            entry("POST", graphql, "application/json", Some(&operation("GetCart", 1))),
+            entry("POST", graphql, "application/json", Some(&operation("GetCart", 2))),
+            entry("POST", graphql, "application/json", Some(&operation("AddItem", 1))),
+        ]}});
+        let file = dir.join("site.har");
+        std::fs::write(&file, har.to_string())?;
+        Ok(file.to_str().ok_or("path")?.to_owned())
+    }
+
+    /// The runs of the one held verdict a claim has, by the claim's short id.
+    fn held_on(store: &Store, reply: &str) -> Option<u64> {
+        let ledger = &store.snapshot().ledger;
+        let id = ledger.claims_starting(id_in(reply)).next()?;
+        ledger.verdicts(id).iter().find_map(|v| match v {
+            Verdict::Held { runs } => Some(runs.get()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn all_captures_keeps_to_the_endpoint_scope() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let har = pages_files_and_operations(dir.path())?;
+        add_evidence(&store, EvidenceKind::HttpExchange, &har).map_err(|r| r.to_string())?;
+        let propose = |kind| {
+            let claim = Claim {
+                kind,
+                premises: BTreeSet::new(),
+            };
+            propose_on_all(&store, claim).map_err(|r| r.to_string())
+        };
+        let statuses = |endpoint: &str| {
+            ClaimKind::StatusSet(ledger_core::StatusSet {
+                endpoint: endpoint.into(),
+                statuses: [200].into(),
+            })
+        };
+        let pages = propose(statuses("GET shop.example/{page} type=text/html"))?;
+        assert_eq!(held_on(&store, &pages), Some(2), "{pages}");
+        let files = propose(statuses("GET shop.example/{file}"))?;
+        assert_eq!(held_on(&store, &files), Some(4), "{files}");
+        let cart = ClaimKind::RequestBodySchema(ledger_core::RequestBodySchema {
+            endpoint: "POST api.shop.example/graphql body.operationName=GetCart".into(),
+            schema: rmcp::serde_json::json!({"properties": {"operationName": {"const": "GetCart"}}}),
+        });
+        let cart = propose(cart)?;
+        assert_eq!(held_on(&store, &cart), Some(2), "{cart}");
+        let listed = |endpoint| {
+            ask(&store, About::Evidence, None, Some(endpoint), None).map_err(|r| r.to_string())
+        };
+        let html = listed("GET shop.example/{page} type=text/html")?;
+        assert_eq!(html.matches("evidence ").count(), 2, "{html}");
+        let add = listed("POST api.shop.example/graphql body.operationName=AddItem")?;
+        assert_eq!(add.matches("evidence ").count(), 1, "{add}");
         Ok(())
     }
 

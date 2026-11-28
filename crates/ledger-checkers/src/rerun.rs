@@ -191,7 +191,12 @@ fn moved_endpoint(
     limit: Duration,
 ) -> Option<Outcome> {
     let written = claim_subject(kind);
-    let (method, host, path, conditions) = Endpoint::parse(written).ok()?.parts();
+    let endpoint = Endpoint::parse(written).ok()?;
+    let (method, host, path, conditions) = endpoint.parts();
+    let scope = match endpoint.scope() {
+        "" => String::new(),
+        scope => format!(" {scope}"),
+    };
     let template: Vec<&str> = path.split('/').collect();
     let mut candidates: BTreeMap<String, usize> = BTreeMap::new();
     for (_, _, exchange) in &build.exchanges {
@@ -217,7 +222,7 @@ fn moved_endpoint(
                 format!("?{conditions}")
             };
             candidates.insert(
-                format!("{method} {host}{}{query}", renamed.join("/")),
+                format!("{method} {host}{}{query}{scope}", renamed.join("/")),
                 changed,
             );
         }
@@ -516,8 +521,29 @@ mod tests {
             schema("GET game.example/api/v1/shop", stocked),
             true,
         )?;
+        let titled = serde_json::json!({"required": ["title"]});
+        let news = file(
+            &mut ledger,
+            schema(
+                "GET game.example/api/v1/news/{id} type=application/json",
+                titled,
+            ),
+            true,
+        )?;
+        let mut json = exchange(
+            "https://game.example/api/v2/news/9",
+            200,
+            &serde_json::json!({"title": "event"}),
+        );
+        if let Some(response) = &mut json.response {
+            response.headers.push(ledger_core::Header {
+                name: "content-type".into(),
+                value: "application/json".into(),
+            });
+        }
         let mut build = Build::default();
         build.add_exchanges([
+            json,
             exchange(
                 "https://game.example/api/v2/score/7",
                 200,
@@ -549,6 +575,14 @@ mod tests {
         );
         // Nothing in the new build looks like the shop, so there is nothing to suggest.
         assert_eq!(outcome(&shop), Some(Outcome::NoEvidence));
+        // A moved endpoint keeps its scope: the news item sent without a media type stays out.
+        assert_eq!(
+            outcome(&news),
+            Some(Outcome::Moved {
+                to: "it holds for `GET game.example/api/v2/news/{id} type=application/json`".into(),
+                runs: 1,
+            })
+        );
         Ok(())
     }
 }

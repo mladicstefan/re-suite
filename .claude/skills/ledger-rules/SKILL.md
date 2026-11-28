@@ -68,6 +68,15 @@ Every new `ClaimKind` variant needs all four, in the same change:
 ## Checkers are offline
 - Checkers replay saved evidence only. Never send anything to a live target.
 
+## One place says which captures a web claim is about
+- `ledger_checkers::is_about`, through `Endpoint::mismatch`, decides it: the
+  endpoint's request line, its scope (`type=`, `body.name=value`) and the statuses
+  the claim covers. Checks, `all_captures` and `ask` all go through it. The store's
+  index may rule a capture out by what it holds; where the scope reads more than
+  the index holds, the capture itself is read. Never decide it a second way.
+- A change to the endpoint grammar keeps every endpoint that parsed before
+  reading as it did (`endpoints_written_before_scopes_read_as_they_did`).
+
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and
   the CLI never do; a checker reads what a tool printed from stored evidence. The
