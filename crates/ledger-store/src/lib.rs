@@ -693,6 +693,7 @@ mod tests {
     fn held() -> Verdict {
         Verdict::Held {
             runs: NonZeroU64::MIN,
+            skipped: None,
         }
     }
 

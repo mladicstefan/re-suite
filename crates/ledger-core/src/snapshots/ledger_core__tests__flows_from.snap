@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: token.sentence()
+---
+`GET api.shop.example/v1/me` requests carry at `header:Authorization` the `body:/token` of the newest earlier `POST api.shop.example/v1/login` response.

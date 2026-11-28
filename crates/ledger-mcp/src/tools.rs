@@ -13,7 +13,7 @@ use std::time::Duration;
 use ledger_checkers::rerun::{Build, Outcome, rerun};
 use ledger_checkers::{
     CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
-    har_exchanges, is_about, socket_is_about,
+    endpoints_of, har_exchanges, is_about, socket_is_about,
 };
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
@@ -478,6 +478,23 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
             c.detail
         );
     }
+    let held = after
+        .ledger
+        .current_verdicts(&id)
+        .filter(|(_, counts)| *counts);
+    if let Some((
+        Verdict::Held {
+            runs,
+            skipped: Some(n),
+        },
+        _,
+    )) = held.last()
+    {
+        let _ = write!(
+            out,
+            "\nheld on {runs} runs; {n} more of the captures it is about had nothing to check"
+        );
+    }
     if reused {
         out.push_str("\nalready checked on exactly this evidence; not replayed");
     }
@@ -489,7 +506,8 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 
 /// [`propose`] on every capture in the ledger that the claim is about: its endpoint
 /// with its scope, and the responses it covers, or for a message claim the sockets at
-/// its address with a message it keeps. The agent does not have to pick them out, and a
+/// its address with a message it keeps; for a claim checked on sessions, with the
+/// sessions that recorded them. The agent does not have to pick them out, and a
 /// capture of another status cannot get in by mistake. For claims about snapshots,
 /// which are not indexed by what they show, it files the claim unchecked.
 ///
@@ -509,39 +527,50 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
             }
         }
     }
-    // A claim about snapshots or binaries has no endpoint, and no capture is about it.
-    if let Some(endpoint) = endpoint_of(&claim.kind).and_then(|e| Endpoint::parse(e).ok()) {
+    // A claim about snapshots or binaries has no endpoint, and no capture is about it;
+    // a flow claim has two.
+    {
         let ledger = &store.snapshot().ledger;
-        about.extend(captures_where(store, ledger, &endpoint, |e| {
-            is_about(&claim.kind, e)
-        })?);
+        let mut seen = BTreeSet::new();
+        for endpoint in endpoints_of(&claim.kind).filter_map(|e| Endpoint::parse(e).ok()) {
+            let found = captures_where(store, ledger, &endpoint, |e| is_about(&claim.kind, e))?;
+            about.extend(found.into_iter().filter(|id| seen.insert(id.clone())));
+        }
     }
     let found = about.len();
-    if let ClaimKind::SentFrom(sent) = &claim.kind {
-        about = sent_from_evidence(store, &store.snapshot().ledger, sent, about);
+    match &claim.kind {
+        ClaimKind::SentFrom(sent) => {
+            about = sent_from_evidence(store, &store.snapshot().ledger, sent, about);
+        }
+        // A flow claim is checked in the order its sessions sent their requests.
+        ClaimKind::FlowsFrom(_) => {
+            about = recorded_by_sessions(store, &store.snapshot().ledger, about, |_, _| {});
+        }
+        _ => {}
     }
     let recorded = about.len();
+    let flows = matches!(claim.kind, ClaimKind::FlowsFrom(_));
     let mut out = propose(store, claim, &about)?;
     if found == 0 {
         out.push_str("\nno capture in this ledger is about this claim");
+    } else if recorded == 0 && flows {
+        out.push_str("\nno session in this ledger recorded the captures this claim is about, so the order they were sent in is unknown: add the session they were captured in with add_evidence kind=session");
     } else if recorded == 0 {
         out.push_str("\nno session in this ledger recorded what sent the captures this claim is about: add the session they were captured in with add_evidence kind=session");
     }
     Ok(out)
 }
 
-/// What a `sent_from` claim is checked on, from the `captures` it is about: each session
-/// that recorded one of them, and those of them it recorded; for a claim that names a
-/// module, also the source of every script those sessions parsed from the claim's
-/// address, and the tree recovered from each. Empty when no session recorded any.
-fn sent_from_evidence(
+/// Each session that recorded one of `captures`, and those of them it recorded, with
+/// what `also` adds for a session: what a claim checked on sessions is given. Empty when
+/// no session recorded any.
+fn recorded_by_sessions(
     store: &Store,
     ledger: &Ledger,
-    claim: &ledger_core::SentFrom,
     captures: Vec<String>,
+    mut also: impl FnMut(&Session, &mut BTreeSet<String>),
 ) -> Vec<String> {
     let captures: BTreeSet<String> = captures.into_iter().collect();
-    let trees = recovered(ledger);
     let mut evidence = BTreeSet::new();
     for id in ledger.evidence_of(EvidenceKind::Session) {
         // A session that does not read records nothing.
@@ -555,8 +584,25 @@ fn sent_from_evidence(
         }
         evidence.insert(id.to_string());
         evidence.extend(recorded.into_iter().map(str::to_owned));
+        also(&record, &mut evidence);
+    }
+    evidence.into_iter().collect()
+}
+
+/// What a `sent_from` claim is checked on, from the `captures` it is about: each session
+/// that recorded one of them, and those of them it recorded; for a claim that names a
+/// module, also the source of every script those sessions parsed from the claim's
+/// address, and the tree recovered from each. Empty when no session recorded any.
+fn sent_from_evidence(
+    store: &Store,
+    ledger: &Ledger,
+    claim: &ledger_core::SentFrom,
+    captures: Vec<String>,
+) -> Vec<String> {
+    let trees = recovered(ledger);
+    recorded_by_sessions(store, ledger, captures, |record, evidence| {
         if claim.module.is_none() {
-            continue;
+            return;
         }
         let there =
             |s: &&Script| s.address.as_str().split(['?', '#']).next() == Some(&*claim.script);
@@ -564,8 +610,7 @@ fn sent_from_evidence(
             evidence.insert(script.source.to_string());
             evidence.extend(trees.get(&script.source).map(ToString::to_string));
         }
-    }
-    evidence.into_iter().collect()
+    })
 }
 
 /// The ids of the indexed captures of `endpoint` that `keep` keeps, in id order. The
@@ -1107,7 +1152,9 @@ fn rerun_rows(
     for replayed in rerun(ledger, &build, CHECK_LIMIT) {
         // A claim about snapshots, binaries, technologies, code or socket messages has no
         // exchange to replay. A `sent_from` claim has, but is about the stacks a session
-        // recorded, which a build of exchanges does not hold.
+        // recorded, which a build of exchanges does not hold. A `flows_from` claim has no
+        // one endpoint and is about the order a session sent its requests in, which a
+        // build does not hold either.
         let stacks = matches!(replayed.claim.kind, ClaimKind::SentFrom(_));
         if stacks || endpoint_of(&replayed.claim.kind).is_none() {
             other += 1;
@@ -1154,7 +1201,7 @@ fn rerun_rows(
     if other > 0 {
         let _ = write!(
             line,
-            "; not rerun: {other} held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)"
+            "; not rerun: {other} held claims about other evidence (snapshots, code, technologies, socket messages, call stacks, values that flow through a session)"
         );
     }
     line.push('\n');
@@ -1796,7 +1843,12 @@ pub fn explain(store: &Store, claim: &str) -> Result<String, Rejection> {
     earlier -= usize::from(first.is_some());
     for (verdict, counts) in listed.map(|at| verdicts[at]) {
         let _ = match verdict {
-            Verdict::Held { runs } => write!(out, "\nheld on {runs} runs (replayed, not proved)"),
+            Verdict::Held { runs, skipped } => {
+                let skipped = skipped.map_or_else(String::new, |n| {
+                    format!("; {n} more of the captures it is about had nothing to check")
+                });
+                write!(out, "\nheld on {runs} runs (replayed, not proved){skipped}")
+            }
             Verdict::Refuted { counterexample: c } => {
                 write!(
                     out,
@@ -2937,7 +2989,7 @@ mod tests {
         let ledger = &store.snapshot().ledger;
         let id = ledger.claims_starting(id_in(reply)).next()?;
         ledger.verdicts(id).iter().find_map(|v| match v {
-            Verdict::Held { runs } => Some(runs.get()),
+            Verdict::Held { runs, .. } => Some(runs.get()),
             _ => None,
         })
     }
@@ -2978,6 +3030,80 @@ mod tests {
         assert_eq!(html.matches("evidence ").count(), 2, "{html}");
         let add = listed("POST api.shop.example/graphql body.operationName=AddItem")?;
         assert_eq!(add.matches("evidence ").count(), 1, "{add}");
+        Ok(())
+    }
+
+    /// A request before the login, the login, and a request that sends its token.
+    const LOGIN: &str = r#"{"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["api.shop.example"]}}
+{"exchange": {"at": 0, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": "https://api.shop.example/v1/me"}, "response": {"status": 401}}}}
+{"exchange": {"at": 10, "page": "https://shop.example/", "exchange": {"request": {"method": "POST", "url": "https://api.shop.example/v1/login", "body": {"text": "{\"password\": \"hunter2hunter2\"}"}}, "response": {"status": 200, "body": {"text": "{\"token\": \"tok-s3cret-0001\", \"user\": \"ann-0000000001\"}"}}}}}
+{"exchange": {"at": 20, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": "https://api.shop.example/v1/me", "headers": [{"name": "authorization", "value": "Bearer tok-s3cret-0001"}]}, "response": {"status": 200}}}}
+"#;
+
+    #[test]
+    fn all_captures_gives_a_flow_claim_its_sessions_and_never_shows_a_value() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let file = dir.path().join("login.session");
+        std::fs::write(&file, LOGIN)?;
+        let path = file.to_str().ok_or("path")?;
+        let imported =
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        let session = named(&store, &imported)?;
+        let flow = |endpoint: &str, source: &str, source_place: &str| Claim {
+            kind: ClaimKind::FlowsFrom(ledger_core::FlowsFrom {
+                endpoint: endpoint.into(),
+                place: "header:Authorization".into(),
+                source: source.into(),
+                source_place: source_place.into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let flows =
+            |endpoint: &str, place: &str| flow(endpoint, "POST api.shop.example/v1/login", place);
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+            text
+        };
+        let me = "GET api.shop.example/v1/me";
+        let held = say(
+            "the token flows",
+            propose_on_all(&store, flows(me, "body:/token")),
+        );
+        assert_eq!(held_on(&store, &held), Some(1), "{held}");
+        let id = find_claim(&store.snapshot().ledger, id_in(&held)).map_err(|r| r.to_string())?;
+        let read: BTreeSet<EvidenceId> = store
+            .snapshot()
+            .ledger
+            .evidence_read(&id)
+            .cloned()
+            .collect();
+        assert!(read.contains(&session) && read.len() == 4, "{read:?}");
+        say("explain it", explain(&store, id_in(&held)));
+        let wrong = say(
+            "another value of the login",
+            propose_on_all(&store, flows(me, "body:/user")),
+        );
+        assert!(wrong.contains("refuted by"), "{wrong}");
+        say(
+            "a value the login never gave",
+            propose_on_all(&store, flows(me, "body:/name")),
+        );
+        say(
+            "no request is about the endpoint",
+            propose_on_all(&store, flows("GET api.shop.example/v1/cart", "body:/token")),
+        );
+        let nowhere = flow("GET /v1/cart", "POST /v1/logout", "body:/token");
+        say(
+            "no capture is about either endpoint",
+            propose_on_all(&store, nowhere),
+        );
+        insta::assert_snapshot!("flows_from", log);
+        for value in ["s3cret", "hunter2", "ann-0"] {
+            assert!(!log.contains(value), "a value was shown: {value}");
+        }
         Ok(())
     }
 
@@ -4280,6 +4406,7 @@ mod tests {
                 evidence: BTreeSet::from([evidence.clone()]),
                 verdict: Verdict::Held {
                     runs: std::num::NonZeroU64::MIN,
+                    skipped: None,
                 },
                 checker: Some(older.clone()),
             })?;
@@ -4610,7 +4737,7 @@ mod tests {
         let reply =
             ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
         for line in [
-            "\nclaims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)\n",
+            "\nclaims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks, values that flow through a session)\n",
             "\nsockets: 1 only in the older, 1 only in the newer, 1 in both\n",
             "\nsocket     only in the older  wss://chat.example/presence\n",
             "\nsocket     only in the newer  wss://chat.example/typing\n",
@@ -4765,6 +4892,50 @@ mod tests {
     }
 
     #[test]
+    fn a_held_flow_claim_is_not_rerun_on_the_newer_session() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let import = |name: &str, text: &str| -> Result<EvidenceId, Box<dyn std::error::Error>> {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            Ok(EvidenceId::of(
+                &Session::from_capture(text.as_bytes())?.record,
+            ))
+        };
+        let older = import("login.session", LOGIN)?;
+        let claim = Claim {
+            kind: ClaimKind::FlowsFrom(ledger_core::FlowsFrom {
+                endpoint: "GET api.shop.example/v1/me".into(),
+                place: "header:authorization".into(),
+                source: "POST api.shop.example/v1/login".into(),
+                source_place: "body:/token".into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let held = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+        assert!(held.contains("\nheld "), "{held}");
+        let newer = import(
+            "cart.v2.session",
+            include_str!("../tests/fixtures/cart.v2.session"),
+        )?;
+        let subject = format!("{older} {newer}");
+        let reply =
+            ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
+        // A build of exchanges holds no session order: the claim is counted, not replayed.
+        assert!(
+            reply.contains("claims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks, values that flow through a session)\n"),
+            "{reply}"
+        );
+        assert!(
+            !reply.contains(&format!("claim {}", id_in(&held))),
+            "{reply}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_held_sent_from_claim_is_not_rerun_on_the_newer_session() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("l.db"))?;
@@ -4801,7 +4972,7 @@ mod tests {
             ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
         // A build of exchanges holds no stacks: the claim is neither refuted nor without a capture.
         assert!(
-            reply.contains("claims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks)\n"),
+            reply.contains("claims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages, call stacks, values that flow through a session)\n"),
             "{reply}"
         );
         assert!(

@@ -207,7 +207,7 @@ async fn a_request_chromium_sent_is_traced_to_its_module_and_held_to_come_from_t
     // is refuted by one of them.
     let held = verdict(&store, &endpoint, &address, "module-318.js")?;
     assert!(
-        matches!(held, Some(Verdict::Held { runs }) if runs.get() == 2),
+        matches!(held, Some(Verdict::Held { runs, .. }) if runs.get() == 2),
         "{held:?}"
     );
     let refuted = verdict(&store, &endpoint, &address, "module-642.js")?;

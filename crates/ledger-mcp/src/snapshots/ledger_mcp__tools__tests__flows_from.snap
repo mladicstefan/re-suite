@@ -1,0 +1,32 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+the token flows
+seq 6
+held         1478b467e4a7  `GET api.shop.example/v1/me` requests carry at `header:Authorization` the `body:/token` of the newest earlier `POST api.shop.example/v1/login` response.
+held on 1 runs; 1 more of the captures it is about had nothing to check
+
+explain it
+seq 6
+held         1478b467e4a7  `GET api.shop.example/v1/me` requests carry at `header:Authorization` the `body:/token` of the newest earlier `POST api.shop.example/v1/login` response.
+held on 1 runs (replayed, not proved); 1 more of the captures it is about had nothing to check
+
+another value of the login
+seq 8
+refuted      2c530b8f4cc4  `GET api.shop.example/v1/me` requests carry at `header:Authorization` the `body:/user` of the newest earlier `POST api.shop.example/v1/login` response.
+refuted by cca48097f5dc: it sends 22 bytes at `header:Authorization`, which do not hold the 14 bytes the newest earlier `POST api.shop.example/v1/login` response, evidence a53fe9e3fe3e, gave at `body:/user`
+
+a value the login never gave
+seq 10
+refuted      a367b9108df8  `GET api.shop.example/v1/me` requests carry at `header:Authorization` the `body:/name` of the newest earlier `POST api.shop.example/v1/login` response.
+refuted by cca48097f5dc: it sends 22 bytes at `header:Authorization`, and no earlier `POST api.shop.example/v1/login` response in its session gave a value at `body:/name`
+replaces refuted 2c530b8f4cc4; changed: /source_place was "body:/user", now "body:/name"
+
+no request is about the endpoint
+REJECTED evidence_not_applicable [ce1e29d397c5]: It is a session in which no request given is about `GET api.shop.example/v1/cart`, which the claim says nothing about. Next: The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, code facts with the session that loaded their script, or sessions with the captures they recorded.
+
+no capture is about either endpoint
+seq 12
+unchecked    44e5eddc9fa5  `GET /v1/cart` requests carry at `header:Authorization` the `body:/token` of the newest earlier `POST /v1/logout` response.
+no capture in this ledger is about this claim

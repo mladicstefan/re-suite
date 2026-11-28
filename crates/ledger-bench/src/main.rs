@@ -67,6 +67,7 @@ fn held(claim: &ClaimId) -> Event {
         evidence: [].into(),
         verdict: Verdict::Held {
             runs: NonZeroU64::MIN,
+            skipped: None,
         },
         checker: None,
     }

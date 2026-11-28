@@ -114,7 +114,7 @@ struct Operation {
 fn held_on(ledger: &Ledger, id: &ClaimId) -> u64 {
     let runs = ledger.current_verdicts(id).filter(|(_, counts)| *counts);
     let runs = runs.filter_map(|(verdict, _)| match verdict {
-        Verdict::Held { runs } => Some(runs.get()),
+        Verdict::Held { runs, .. } => Some(runs.get()),
         _ => None,
     });
     runs.max().unwrap_or_default()
@@ -630,9 +630,11 @@ mod tests {
             let verdict = match fate {
                 Fate::Held(runs) => Some(Verdict::Held {
                     runs: NonZeroU64::new(*runs).ok_or("runs")?,
+                    skipped: None,
                 }),
                 Fate::OnHold => Some(Verdict::Held {
                     runs: NonZeroU64::MIN,
+                    skipped: None,
                 }),
                 Fate::Refuted => Some(Verdict::Refuted {
                     counterexample: Counterexample {

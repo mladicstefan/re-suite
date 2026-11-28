@@ -4,6 +4,7 @@ pub mod format;
 pub mod rerun;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -11,14 +12,15 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
+use ledger_core::flow::{self, MIN_VALUE};
 use ledger_core::session::{Direction, Frame, Message, Place, Sent, Socket};
 use ledger_core::traffic::{Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
-    EvidenceId, EvidenceKind, FieldKind, Function, FunctionRef, HttpExchange, HttpRequest,
-    MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, RequestSignature, ResponseSchema,
-    SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart, SourceTree, TechnologyFacts, Verdict,
-    media_type,
+    EvidenceId, EvidenceKind, FieldKind, FlowsFrom, Function, FunctionRef, HttpExchange,
+    HttpRequest, MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, RequestSignature,
+    ResponseSchema, SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart, SourceTree,
+    TechnologyFacts, Verdict, media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -122,7 +124,10 @@ fn replay<E: Sync>(
         None if late.load(Ordering::Relaxed) => Verdict::Inconclusive {
             reason: "time limit reached before all evidence was replayed".into(),
         },
-        None => Verdict::Held { runs },
+        None => Verdict::Held {
+            runs,
+            skipped: None,
+        },
     }
 }
 
@@ -565,7 +570,10 @@ impl Checker<'_> for MessageSchemaChecker {
                     counterexample: Counterexample { evidence, detail },
                 }
             }
-            (None, Some(runs)) => Verdict::Held { runs },
+            (None, Some(runs)) => Verdict::Held {
+                runs,
+                skipped: None,
+            },
             (None, None) => Verdict::Inconclusive {
                 reason: "no message is about the claim".into(),
             },
@@ -1549,9 +1557,151 @@ impl<'e> Checker<'e> for SentFromChecker<'e> {
     }
 }
 
+/// Checks a `flows_from` claim on sessions, each walked in the order it sent its requests.
+pub struct FlowsFromChecker;
+
+/// The first characters of an id, as agents are shown it.
+fn short(id: &EvidenceId) -> &str {
+    id.as_str().get(..12).unwrap_or(id.as_str())
+}
+
+/// Why `sent`, a value a request sends, does not hold the newest of the values the
+/// source gave earlier in its session (`given`, oldest first). Lengths only: values are
+/// keys and tokens.
+fn came_from(claim: &FlowsFrom, sent: &str, given: &[(&EvidenceId, String)]) -> Result<(), String> {
+    let (place, from) = (&claim.place, &claim.source_place);
+    let len = sent.len();
+    let Some((newest, value)) = given.last() else {
+        return Err(format!(
+            "it sends {len} bytes at `{place}`, and no earlier `{}` response in its session gave a value at `{from}`",
+            claim.source
+        ));
+    };
+    let (newest, got) = (short(newest), value.len());
+    if got < MIN_VALUE {
+        return Err(format!(
+            "the newest earlier `{}` response, evidence {newest}, gave {got} bytes at `{from}`: under {MIN_VALUE} bytes, a value matches by chance",
+            claim.source
+        ));
+    }
+    if sent.contains(value.as_str()) {
+        return Ok(());
+    }
+    let mut detail = format!(
+        "it sends {len} bytes at `{place}`, which do not hold the {got} bytes the newest earlier `{}` response, evidence {newest}, gave at `{from}`",
+        claim.source
+    );
+    let older = (given.iter().rev().skip(1))
+        .find(|(_, v)| v.len() >= MIN_VALUE && sent.contains(v.as_str()));
+    if let Some((older, _)) = older {
+        let older = short(older);
+        let _ = write!(
+            detail,
+            "; they hold what an older one gave, evidence {older}, so the value was replaced"
+        );
+    }
+    Err(detail)
+}
+
+impl<'e> Checker<'e> for FlowsFromChecker {
+    const ID: &'static str = "flows_from";
+    const VERSION: u32 = 1;
+    type Claim = FlowsFrom;
+    /// One session: the exchanges given that it names, in the order it sent them.
+    type Evidence = Vec<(&'e EvidenceId, &'e HttpExchange)>;
+
+    fn check(
+        &self,
+        claim: &Self::Claim,
+        evidence: &[Item<Self::Evidence>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        let invalid = |why: &str| CheckError::InvalidClaim(why.into());
+        let [(endpoint, every), (source, answered)] = flow_scopes(claim);
+        let (endpoint, source) = (Endpoint::parse(endpoint), Endpoint::parse(source));
+        let (endpoint, source) = (endpoint.map_err(invalid)?, source.map_err(invalid)?);
+        let place = flow::Place::request(&claim.place).map_err(invalid)?;
+        let gave = flow::Place::response(&claim.source_place).map_err(invalid)?;
+        let Some(first) = evidence.first() else {
+            return Ok(Verdict::Inconclusive {
+                reason: "no session was given".into(),
+            });
+        };
+        let (mut carried, mut skipped, mut disagree) = (0_u64, 0_u64, 0_u64);
+        let (mut wrong, mut late) = (None, false);
+        'sessions: for session in evidence {
+            let mut earlier: Vec<(&EvidenceId, String)> = Vec::new();
+            for &(id, exchange) in &session.data {
+                if Instant::now() >= deadline {
+                    late = true;
+                    break 'sessions;
+                }
+                // A request is judged before its own response can give anything.
+                if not_about(&endpoint, &every, exchange).is_none() {
+                    match place.in_request(&exchange.request) {
+                        None => skipped += 1,
+                        Some(sent) => {
+                            carried += 1;
+                            if let Err(detail) = came_from(claim, &sent, &earlier) {
+                                disagree += 1;
+                                wrong.get_or_insert((id, detail));
+                            }
+                        }
+                    }
+                }
+                let response = exchange.response.as_ref();
+                if not_about(&source, &answered, exchange).is_none()
+                    && let Some(value) = response.and_then(|r| gave.in_response(r))
+                {
+                    earlier.push((id, value));
+                }
+            }
+        }
+        if let Some((id, mut detail)) = wrong {
+            if let Some((cut, _)) = detail.char_indices().nth(MAX_DETAIL) {
+                detail.truncate(cut);
+                detail.push('…');
+            }
+            if disagree > 1 {
+                detail = format!(
+                    "{detail} ({disagree} of {carried} requests disagree; this is the first)"
+                );
+            }
+            let evidence = id.clone();
+            return Ok(Verdict::Refuted {
+                counterexample: Counterexample { evidence, detail },
+            });
+        }
+        if late {
+            return Ok(Verdict::Inconclusive {
+                reason: "time limit reached before every session was walked".into(),
+            });
+        }
+        match (NonZeroU64::new(carried), skipped) {
+            (Some(runs), skipped) => Ok(Verdict::Held {
+                runs,
+                skipped: NonZeroU64::new(skipped),
+            }),
+            (None, 0) => Err(CheckError::NotApplicable(
+                first.id.clone(),
+                format!(
+                    "a session in which no request given is about `{}`",
+                    claim.endpoint
+                ),
+            )),
+            (None, skipped) => Ok(Verdict::Inconclusive {
+                reason: format!(
+                    "none of the {skipped} requests given about `{}` sends a value at `{}`",
+                    claim.endpoint, claim.place
+                ),
+            }),
+        }
+    }
+}
+
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 17] = [
+pub const CHECKERS: [(&str, u32); 18] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1569,6 +1719,7 @@ pub const CHECKERS: [(&str, u32); 17] = [
     (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
     (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
     (SentFromChecker::ID, SentFromChecker::VERSION),
+    (FlowsFromChecker::ID, FlowsFromChecker::VERSION),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1593,6 +1744,7 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::RequestSignature(_) => (SignatureChecker::ID, SignatureChecker::VERSION),
         ClaimKind::ResponseSchema(_) => (SchemaChecker::ID, SchemaChecker::VERSION),
         ClaimKind::MessageSchema(_) => (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
+        ClaimKind::FlowsFrom(_) => (FlowsFromChecker::ID, FlowsFromChecker::VERSION),
     };
     CheckerRef {
         id: id.to_owned(),
@@ -1675,25 +1827,55 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
         | ClaimKind::CallEdge(_)
         | ClaimKind::UsesTechnology(_)
         | ClaimKind::NamesEndpoint(_)
-        | ClaimKind::MessageSchema(_) => None,
+        | ClaimKind::MessageSchema(_)
+        | ClaimKind::FlowsFrom(_) => None,
+    }
+}
+
+/// A flow claim's two endpoints and which of their exchanges it reads: every request
+/// to the first, and the answered ones of the second.
+fn flow_scopes(claim: &FlowsFrom) -> [(&str, Scope); 2] {
+    [
+        (&claim.endpoint, Scope::Any),
+        (&claim.source, Scope::Answered),
+    ]
+}
+
+/// Every endpoint a claim reads captures of, with which of them: one for a web claim,
+/// two for a flow claim, none for a claim about snapshots or binaries.
+fn scopes(claim: &ClaimKind) -> [Option<(&str, Scope)>; 2] {
+    match claim {
+        ClaimKind::FlowsFrom(c) => flow_scopes(c).map(Some),
+        _ => [scope(claim), None],
     }
 }
 
 /// The endpoint a web claim is about, as written; `None` for a claim about snapshots
-/// or binaries.
+/// or binaries, and for a flow claim, which no single endpoint states.
 #[must_use]
 pub fn endpoint_of(claim: &ClaimKind) -> Option<&str> {
     scope(claim).map(|(endpoint, _)| endpoint)
 }
 
+/// Every endpoint whose captures a claim reads, as written.
+pub fn endpoints_of(claim: &ClaimKind) -> impl Iterator<Item = &str> {
+    scopes(claim)
+        .into_iter()
+        .flatten()
+        .map(|(endpoint, _)| endpoint)
+}
+
 /// Whether a captured exchange is one a claim speaks about: its endpoint with its
-/// scope, and the kind of response the claim covers. Never true for a claim about
-/// snapshots.
+/// scope, and the kind of response the claim covers; for a flow claim, either of its
+/// two. Never true for a claim about snapshots.
 #[must_use]
 pub fn is_about(claim: &ClaimKind, exchange: &HttpExchange) -> bool {
-    scope(claim).is_some_and(|(endpoint, scope)| {
-        Endpoint::parse(endpoint).is_ok_and(|e| not_about(&e, &scope, exchange).is_none())
-    })
+    scopes(claim)
+        .into_iter()
+        .flatten()
+        .any(|(endpoint, scope)| {
+            Endpoint::parse(endpoint).is_ok_and(|e| not_about(&e, &scope, exchange).is_none())
+        })
 }
 
 /// For each group of captured traffic, whether a claim in `claims` is about at least
@@ -1840,6 +2022,52 @@ fn captures_of(
         .cloned()
         .collect();
     exchanges(&captures, claim)
+}
+
+/// A flow claim's evidence, read: the sessions, and by id the exchanges they name.
+type Flows = (Vec<Item<Session>>, BTreeMap<EvidenceId, HttpExchange>);
+
+/// A flow claim's evidence: the sessions, and the exchanges they name that the claim
+/// is about. An exchange no session given names has no place in an order.
+fn flow_evidence(evidence: &[Raw<'_>], claim: &FlowsFrom) -> Result<Flows, CheckError> {
+    let (sessions, captures): (Vec<Raw<'_>>, Vec<Raw<'_>>) =
+        (evidence.iter().cloned()).partition(|(_, kind, _)| *kind == EvidenceKind::Session);
+    let sessions = decode(
+        EvidenceKind::Session,
+        Session::MAX,
+        &sessions,
+        Session::read,
+    )?;
+    let captures = decode(
+        EvidenceKind::HttpExchange,
+        MAX_PARSED_EVIDENCE,
+        &captures,
+        http_exchange,
+    )?;
+    let named: BTreeSet<&EvidenceId> = (sessions.iter())
+        .flat_map(|s| s.data.exchanges())
+        .map(|sent| &sent.exchange)
+        .collect();
+    let [(endpoint, asked), (source, answered)] = flow_scopes(claim);
+    let invalid = |why: &str| CheckError::InvalidClaim(why.into());
+    let (endpoint, source) = (Endpoint::parse(endpoint), Endpoint::parse(source));
+    let (endpoint, source) = (endpoint.map_err(invalid)?, source.map_err(invalid)?);
+    for capture in &captures {
+        if let Some(what) = not_about(&endpoint, &asked, &capture.data)
+            && not_about(&source, &answered, &capture.data).is_some()
+        {
+            return Err(CheckError::NotApplicable(capture.id.clone(), what));
+        }
+        if !named.contains(&capture.id) {
+            return Err(CheckError::NotApplicable(
+                capture.id.clone(),
+                "an exchange that no session given with it names, so when it was sent is unknown"
+                    .into(),
+            ));
+        }
+    }
+    let captures = captures.into_iter().map(|c| (c.id, c.data)).collect();
+    Ok((sessions, captures))
 }
 
 /// The parts of a HAR file that become evidence. Everything else in the file is ignored.
@@ -2136,6 +2364,29 @@ fn run<'e, C: Checker<'e>>(
     verdict
 }
 
+/// Checks a flow claim on each session given, walking the exchanges given that it names
+/// in the order it sent them.
+fn check_flow(
+    id: &ClaimId,
+    claim: &FlowsFrom,
+    evidence: &[Raw<'_>],
+    limit: Duration,
+) -> Result<Verdict, CheckError> {
+    let (sessions, captures) = match flow_evidence(evidence, claim) {
+        Ok(read) => read,
+        Err(e) => return run(&FlowsFromChecker, id, claim, Err(e), limit),
+    };
+    let walk = |session: &Item<Session>| Item {
+        id: session.id.clone(),
+        size: session.size,
+        data: (session.data.exchanges().iter())
+            .filter_map(|sent| captures.get_key_value(&sent.exchange))
+            .collect(),
+    };
+    let walks = sessions.iter().map(walk).collect();
+    run(&FlowsFromChecker, id, claim, Ok(walks), limit)
+}
+
 /// Decodes raw evidence for the claim's kind and runs the matching checker
 /// inside a trace span, giving it `limit` to finish.
 ///
@@ -2187,6 +2438,7 @@ pub fn check_claim(
             let requests = given.requests(&captures_of(evidence, claim)?);
             run(&given.checker, id, c, requests, limit)
         }
+        ClaimKind::FlowsFrom(c) => check_flow(id, c, evidence, limit),
         ClaimKind::ResponseHeader(c) => run(
             &ResponseHeaderChecker,
             id,
@@ -3769,7 +4021,7 @@ mod tests {
         });
         let name = |id: &EvidenceId| named.get(id).cloned().unwrap_or_default();
         match check_claim(&ClaimId::of(b"c"), &claim, raw, Duration::from_secs(5)) {
-            Ok(Verdict::Held { runs }) => format!("held on {runs}"),
+            Ok(Verdict::Held { runs, .. }) => format!("held on {runs}"),
             Ok(Verdict::Refuted { counterexample: c }) => {
                 format!("refuted by {}: {}", name(&c.evidence), c.detail)
             }
@@ -4006,6 +4258,216 @@ mod tests {
         Ok(())
     }
 
+    /// A login, a token used, the token rotated, the new one used, and the old one used
+    /// once more, as a capture file. Each exchange is a method, a path, the request's
+    /// `Authorization` and the response's JSON body.
+    fn login_session() -> Result<ledger_core::session::Captured, String> {
+        let token = |t: &str| format!("Bearer tok-{t}");
+        let sent: [(&str, &str, Option<String>, &str); 6] = [
+            ("GET", "/v1/me", None, "{}"),
+            (
+                "POST",
+                "/v1/login",
+                None,
+                r#"{"token": "tok-aaaaaaaaaaaa", "short": "abc"}"#,
+            ),
+            ("GET", "/v1/me", Some(token("aaaaaaaaaaaa")), "{}"),
+            (
+                "POST",
+                "/v1/token",
+                Some(token("aaaaaaaaaaaa")),
+                r#"{"token": "tok-cccccccccccc"}"#,
+            ),
+            ("GET", "/v1/me", Some(token("cccccccccccc")), "{}"),
+            ("GET", "/v1/orders", Some(token("aaaaaaaaaaaa")), "{}"),
+        ];
+        let mut lines = vec![
+            serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["api.shop.example"]}}),
+        ];
+        for (at, (method, path, authorization, body)) in sent.into_iter().enumerate() {
+            let headers: Vec<_> = (authorization.iter())
+                .map(|value| serde_json::json!({"name": "authorization", "value": value}))
+                .collect();
+            let url = format!("https://api.shop.example{path}");
+            lines.push(serde_json::json!({"exchange": {"at": at * 10, "page": "https://shop.example/", "exchange": {
+                "request": {"method": method, "url": url, "headers": headers},
+                "response": {"status": 200, "body": {"text": body}},
+            }}}));
+        }
+        Session::from_capture(
+            lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        )
+    }
+
+    /// The captures of [`login_session`], each as evidence.
+    fn stored_exchanges(captured: &ledger_core::session::Captured) -> Vec<Raw<'_>> {
+        (captured.exchanges.iter())
+            .map(|bytes| {
+                (
+                    EvidenceId::of(bytes),
+                    EvidenceKind::HttpExchange,
+                    &bytes[..],
+                )
+            })
+            .collect()
+    }
+
+    /// A claim that requests to `endpoint` send at `place` what `source` gave at
+    /// `source_place`, checked on every capture of the session it is about and the
+    /// session, as `all_captures` gives them; the verdict as a line.
+    fn flow_verdict(
+        captured: &ledger_core::session::Captured,
+        (endpoint, place): (&str, &str),
+        (source, source_place): (&str, &str),
+    ) -> String {
+        let claim = ClaimKind::FlowsFrom(FlowsFrom {
+            endpoint: endpoint.into(),
+            place: place.into(),
+            source: source.into(),
+            source_place: source_place.into(),
+        });
+        let exchanges = stored_exchanges(captured);
+        let about =
+            |(_, _, bytes): &&Raw<'_>| http_exchange(bytes).is_ok_and(|e| is_about(&claim, &e));
+        let mut evidence: Vec<Raw<'_>> = exchanges.iter().filter(about).cloned().collect();
+        let record = &captured.record;
+        evidence.push((EvidenceId::of(record), EvidenceKind::Session, &record[..]));
+        match check_claim(
+            &ClaimId::of(b"c"),
+            &claim,
+            &evidence,
+            Duration::from_secs(5),
+        ) {
+            Ok(Verdict::Held { runs, skipped }) => {
+                format!(
+                    "held on {runs}, skipped {}",
+                    skipped.map_or(0, NonZeroU64::get)
+                )
+            }
+            Ok(Verdict::Refuted { counterexample: c }) => {
+                let at = exchanges.iter().position(|(id, _, _)| *id == c.evidence);
+                format!("refuted by exchange {at:?}: {}", c.detail)
+            }
+            Ok(Verdict::Inconclusive { reason }) => format!("inconclusive: {reason}"),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    #[test]
+    fn a_flow_claim_follows_each_session_in_the_order_it_sent() -> Result<(), String> {
+        let captured = login_session()?;
+        let exchanges = stored_exchanges(&captured);
+        let short = |at: usize| exchanges[at].0.as_str()[..12].to_owned();
+        let check = |endpoint, source, place| {
+            flow_verdict(
+                &captured,
+                (endpoint, "header:Authorization"),
+                (source, place),
+            )
+        };
+        let (me, any) = ("GET /v1/me", "POST /v1/{action}");
+        assert_eq!(
+            check(me, any, "body:/token"),
+            "held on 2, skipped 1",
+            "the first request sends no token, and the rotated token is followed"
+        );
+        assert_eq!(
+            check("POST /v1/token", any, "body:/token"),
+            "held on 1, skipped 0",
+            "a request sends what came before it, not what its own response gives"
+        );
+        assert_eq!(
+            check(me, "POST /v1/login", "body:/token"),
+            format!(
+                "refuted by exchange Some(4): it sends 23 bytes at `header:Authorization`, which do not hold the 16 bytes the newest earlier `POST /v1/login` response, evidence {}, gave at `body:/token`",
+                short(1)
+            )
+        );
+        assert_eq!(
+            check("GET /v1/orders", any, "body:/token"),
+            format!(
+                "refuted by exchange Some(5): it sends 23 bytes at `header:Authorization`, which do not hold the 16 bytes the newest earlier `POST /v1/{{action}}` response, evidence {}, gave at `body:/token`; they hold what an older one gave, evidence {}, so the value was replaced",
+                short(3),
+                short(1)
+            )
+        );
+        assert_eq!(
+            check(me, "POST /v1/login", "body:/short"),
+            format!(
+                "refuted by exchange Some(2): the newest earlier `POST /v1/login` response, evidence {}, gave 3 bytes at `body:/short`: under 8 bytes, a value matches by chance (2 of 2 requests disagree; this is the first)",
+                short(1)
+            )
+        );
+        assert_eq!(
+            check(me, "POST /v1/logout", "body:/token"),
+            "refuted by exchange Some(2): it sends 23 bytes at `header:Authorization`, and no earlier `POST /v1/logout` response in its session gave a value at `body:/token` (2 of 2 requests disagree; this is the first)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_flow_claim_needs_a_request_with_a_value_and_its_session() -> Result<(), String> {
+        let captured = login_session()?;
+        let (me, any) = ("GET /v1/me", "POST /v1/{action}");
+        assert_eq!(
+            flow_verdict(&captured, (me, "cookie:sid"), (any, "body:/token")),
+            "inconclusive: none of the 3 requests given about `GET /v1/me` sends a value at `cookie:sid`"
+        );
+        assert_eq!(
+            flow_verdict(
+                &captured,
+                ("GET /v1/cart", "header:Authorization"),
+                (any, "body:/token")
+            ),
+            format!(
+                "error: evidence {} is a session in which no request given is about `GET /v1/cart`, which the claim says nothing about",
+                EvidenceId::of(&captured.record)
+            )
+        );
+        // No capture outside the claim gets in, nor one that no session given names.
+        let exchanges = stored_exchanges(&captured);
+        let record = (
+            EvidenceId::of(&captured.record),
+            EvidenceKind::Session,
+            &captured.record[..],
+        );
+        let given = |evidence: &[Raw<'_>]| {
+            let claim = ClaimKind::FlowsFrom(FlowsFrom {
+                endpoint: me.into(),
+                place: "header:Authorization".into(),
+                source: any.into(),
+                source_place: "body:/token".into(),
+            });
+            check_claim(&ClaimId::of(b"c"), &claim, evidence, Duration::from_secs(5))
+        };
+        let outside = given(&[exchanges[5].clone(), record.clone()]);
+        assert!(
+            matches!(&outside, Err(CheckError::NotApplicable(id, _)) if *id == exchanges[5].0),
+            "{outside:?}"
+        );
+        let alone = given(&exchanges[2..3]);
+        assert!(
+            matches!(&alone, Err(CheckError::NotApplicable(id, _)) if *id == exchanges[2].0),
+            "{alone:?}"
+        );
+        // Out of time is never held.
+        let me = ClaimKind::FlowsFrom(FlowsFrom {
+            endpoint: me.into(),
+            place: "header:Authorization".into(),
+            source: any.into(),
+            source_place: "body:/token".into(),
+        });
+        let all = [&exchanges[..5], &[record]].concat();
+        let late = check_claim(&ClaimId::of(b"c"), &me, &all, Duration::ZERO);
+        assert!(matches!(late, Ok(Verdict::Inconclusive { .. })), "{late:?}");
+        Ok(())
+    }
+
     #[test]
     fn limits_never_yield_held() -> Result<(), CheckError> {
         let claim = ClaimKind::MemoryLayout(MemoryLayout {
@@ -4090,7 +4552,8 @@ mod tests {
         assert_eq!(
             SignatureChecker { key: b"Jefe" }.check(&claim, &[item(b"r", req)], soon())?,
             Verdict::Held {
-                runs: NonZeroU64::MIN
+                runs: NonZeroU64::MIN,
+                skipped: None,
             }
         );
         Ok(())
@@ -4172,7 +4635,7 @@ mod tests {
             check_claim(&ClaimId::of(b"c"), claim, &evidence, Duration::from_secs(5))
         };
         let held = |claim| match check(&claim) {
-            Ok(Verdict::Held { runs }) => Ok(runs.get()),
+            Ok(Verdict::Held { runs, .. }) => Ok(runs.get()),
             other => Err(format!("{other:?}")),
         };
         let refuted = |claim| match check(&claim) {

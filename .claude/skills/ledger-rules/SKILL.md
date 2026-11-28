@@ -41,7 +41,8 @@ These are invariants, not style. A change that breaks one is wrong even if CI pa
 
 ## Verdicts carry their proof
 - A refutation must carry a `Counterexample` (evidence ID + detail).
-- A held verdict must carry a non-zero run count (`NonZeroU64`).
+- A held verdict must carry a non-zero run count (`NonZeroU64`). Captures the claim
+  is about that held nothing to check are counted apart (`skipped`), never in it.
 - A certificate is built only by prover code; never construct one in a
   checker, the MCP server, the CLI or a test helper outside the prover.
 
@@ -83,6 +84,15 @@ Every new `ClaimKind` variant needs all four, in the same change:
   checker keeps exactly those messages, `all_captures` reads every socket the ledger
   holds through it, and a binary message is never read. A refutation names the socket
   and the message's place on it and what failed, never the payload.
+- A `flows_from` claim has two endpoints: it is about every request to the first
+  and every answered exchange of the second, and `is_about` says so. It is checked
+  on sessions, each walked in the order it sent, so `all_captures` gives it the
+  sessions that recorded a capture it is about and those captures
+  (`recorded_by_sessions`, which `sent_from_evidence` uses too), and the checker
+  refuses a capture no session given names. It has no `endpoint_of`: it covers no endpoint in
+  `ask about=uncovered` and is not exported as OpenAPI.
+- A flow is matched on values of `flow::MIN_VALUE` bytes or more, and no reply,
+  counterexample or log line prints a value: places, lengths and ids only.
 
 ## An export states only what holds
 - `ledger-cli --openapi` writes held claims only, and every statement carries
@@ -103,7 +113,9 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - It replays claims about HTTP exchanges and snapshots. A `message_schema` claim is
   not rerun; `ask about=changes` counts it with the claims about other evidence, and
   a `sent_from` claim too: it is about the stacks a session recorded, which a build of
-  exchanges does not hold, so it is neither refuted nor without a capture there.
+  exchanges does not hold, so it is neither refuted nor without a capture there. So is
+  a `flows_from` claim, which has no one endpoint and is about the order a session
+  sent its requests in.
 
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and

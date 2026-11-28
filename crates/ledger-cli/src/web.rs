@@ -1265,7 +1265,8 @@ socket.onopen = () => {{
         assert_eq!(
             held,
             Verdict::Held {
-                runs: std::num::NonZeroU64::MIN
+                runs: std::num::NonZeroU64::MIN,
+                skipped: None,
             }
         );
         let named = serde_json::json!({"properties": {"price": {"type": "string"}}});

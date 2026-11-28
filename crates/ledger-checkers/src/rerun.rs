@@ -117,6 +117,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::StatusSet(c) => &c.endpoint,
         ClaimKind::MessageSchema(c) => &c.endpoint,
         ClaimKind::SentFrom(c) => &c.endpoint,
+        ClaimKind::FlowsFrom(c) => &c.endpoint,
     }
 }
 
@@ -133,7 +134,7 @@ fn holds(id: &ClaimId, kind: &ClaimKind, evidence: &[Raw<'_>], limit: Duration) 
     };
     admit(claim).ok()?;
     match check_claim(id, kind, evidence, limit) {
-        Ok(Verdict::Held { runs }) => Some(runs.get()),
+        Ok(Verdict::Held { runs, .. }) => Some(runs.get()),
         _ => None,
     }
 }
@@ -314,7 +315,7 @@ pub fn rerun<'l>(ledger: &'l Ledger, build: &Build, limit: Duration) -> Vec<Row<
             moved_endpoint(id, &claim.kind, build, limit).unwrap_or(Outcome::NoEvidence)
         } else {
             match check_claim(id, &claim.kind, &evidence, limit) {
-                Ok(Verdict::Held { runs }) => Outcome::Holds { runs: runs.get() },
+                Ok(Verdict::Held { runs, .. }) => Outcome::Holds { runs: runs.get() },
                 Ok(Verdict::Refuted { counterexample }) => {
                     let failed = Outcome::Failed {
                         evidence: counterexample.evidence,
@@ -374,6 +375,7 @@ mod tests {
                 evidence: BTreeSet::new(),
                 verdict: Verdict::Held {
                     runs: NonZeroU64::MIN,
+                    skipped: None,
                 },
                 checker: None,
             })?;

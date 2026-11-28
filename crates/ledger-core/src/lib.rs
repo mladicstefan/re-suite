@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub mod changes;
 pub mod code_facts;
 pub use code_facts::CodeFacts;
+pub mod flow;
 pub mod format;
 pub use format::Format;
 pub mod session;
@@ -723,6 +724,40 @@ impl SentFrom {
     }
 }
 
+/// Requests send a value an earlier response of their session gave. Checked on sessions
+/// with the exchanges they name, in the order sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsFrom {
+    /// The requests' endpoint, see [`Endpoint`].
+    pub endpoint: String,
+    /// `header:Name`, `cookie:name`, `query:name` or `body:/json/pointer`.
+    pub place: String,
+    /// The endpoint whose responses give the value.
+    pub source: String,
+    /// `header:Name`, `set-cookie:name` or `body:/json/pointer`.
+    pub source_place: String,
+}
+
+impl FlowsFrom {
+    /// Plain sentence shown to the human.
+    fn sentence(&self) -> String {
+        // Short enough that a row, which cuts at 160 characters, keeps both places.
+        format!(
+            "`{}` requests carry at `{}` the `{}` of the newest earlier `{}` response.",
+            self.endpoint, self.place, self.source_place, self.source
+        )
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        Endpoint::parse(&self.endpoint).map_err(String::from)?;
+        Endpoint::parse(&self.source).map_err(String::from)?;
+        flow::Place::request(&self.place).map_err(String::from)?;
+        flow::Place::response(&self.source_place).map_err(String::from)?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -743,6 +778,7 @@ pub enum ClaimKind {
     NamesEndpoint(NamesEndpoint),
     MessageSchema(MessageSchema),
     SentFrom(SentFrom),
+    FlowsFrom(FlowsFrom),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -784,6 +820,7 @@ impl Claim {
             ClaimKind::NamesEndpoint(n) => n.script.as_str(),
             ClaimKind::MessageSchema(m) => m.endpoint.as_str(),
             ClaimKind::SentFrom(c) => c.endpoint.as_str(),
+            ClaimKind::FlowsFrom(f) => f.endpoint.as_str(),
         }
     }
 
@@ -811,6 +848,7 @@ impl Claim {
                 "callee",
                 "technology",
                 "endpoint",
+                "place",
             ]
             .map(|part| kind.get(part).cloned())
         };
@@ -843,6 +881,7 @@ impl Claim {
             ClaimKind::NamesEndpoint(c) => c.sentence(),
             ClaimKind::MessageSchema(c) => c.sentence(),
             ClaimKind::SentFrom(c) => c.sentence(),
+            ClaimKind::FlowsFrom(c) => c.sentence(),
         }
     }
 }
@@ -1294,6 +1333,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::NamesEndpoint(c) => c.admissible(),
         ClaimKind::MessageSchema(c) => c.admissible(),
         ClaimKind::SentFrom(c) => c.admissible(),
+        ClaimKind::FlowsFrom(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -1848,9 +1888,19 @@ pub struct Counterexample {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum Verdict {
-    Held { runs: NonZeroU64 },
-    Refuted { counterexample: Counterexample },
-    Inconclusive { reason: String },
+    Held {
+        runs: NonZeroU64,
+        /// Captures the claim is about that held nothing to check, such as requests
+        /// that send no value at a flow's place. Not counted in `runs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skipped: Option<NonZeroU64>,
+    },
+    Refuted {
+        counterexample: Counterexample,
+    },
+    Inconclusive {
+        reason: String,
+    },
 }
 
 /// Which checker produced a verdict. Together with the claim and the evidence
@@ -3239,6 +3289,7 @@ mod tests {
         };
         let yes = || Verdict::Held {
             runs: NonZeroU64::MIN,
+            skipped: None,
         };
         let no = Verdict::Refuted {
             counterexample: Counterexample {
@@ -3339,6 +3390,7 @@ mod tests {
         })?;
         let held = Verdict::Held {
             runs: NonZeroU64::MIN,
+            skipped: None,
         };
         l.apply(Event::Checked {
             claim: base_id.clone(),
@@ -3799,6 +3851,59 @@ mod tests {
         assert_eq!(names(main, "POST /v1/orders").revision_of(&cart), None);
     }
 
+    #[test]
+    fn a_flow_claim_names_two_endpoints_and_a_place_in_each() {
+        let flows = |endpoint: &str, place: &str, source: &str, source_place: &str| Claim {
+            kind: ClaimKind::FlowsFrom(FlowsFrom {
+                endpoint: endpoint.into(),
+                place: place.into(),
+                source: source.into(),
+                source_place: source_place.into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let (me, login) = (
+            "GET api.shop.example/v1/me",
+            "POST api.shop.example/v1/login",
+        );
+        let token = flows(me, "header:Authorization", login, "body:/token");
+        insta::assert_snapshot!("flows_from", token.sentence());
+        for kept in [
+            flows(me, "cookie:sid", login, "set-cookie:sid"),
+            flows(me, "query:token", login, "header:X-Token"),
+            flows(
+                me,
+                "body:/csrf",
+                "GET /{page} type=text/html",
+                "body:/a~1b/0",
+            ),
+        ] {
+            assert!(admit(kept.clone()).is_ok(), "{kept:?}");
+        }
+        for refused in [
+            flows("", "header:Authorization", login, "body:/token"),
+            flows(me, "header:Authorization", "login", "body:/token"),
+            flows(me, "set-cookie:sid", login, "set-cookie:sid"),
+            flows(me, "cookie:sid", login, "cookie:sid"),
+            flows(me, "header:", login, "body:/token"),
+            flows(me, "Authorization", login, "body:/token"),
+            flows(me, "header:Authorization", login, "body:token"),
+            flows(me, "query:token", login, "query:token"),
+        ] {
+            assert!(admit(refused.clone()).is_err(), "{refused:?}");
+        }
+        // Another place in the same requests is another finding; another source revises it.
+        let cookie = flows(me, "cookie:sid", login, "set-cookie:sid");
+        assert_eq!(cookie.revision_of(&token), None);
+        let rotated = flows(
+            me,
+            "header:Authorization",
+            "POST /v1/{action}",
+            "body:/token",
+        );
+        assert!(rotated.revision_of(&token).is_some());
+    }
+
     /// The definition of status, as plain recursion. Exponential on shared premises.
     fn status_by_recursion(l: &Ledger, id: &ClaimId) -> Status {
         let entry = &l.entries[l.index[id]];
@@ -3826,6 +3931,7 @@ mod tests {
                 evidence: BTreeSet::new(),
                 verdict: Verdict::Held {
                     runs: NonZeroU64::MIN,
+                    skipped: None,
                 },
                 checker: None,
             })?;
@@ -3865,7 +3971,7 @@ mod tests {
                 ids.push(id.clone());
                 l.apply(Event::Proposed { claim: admit(c)? })?;
                 let verdict = match fate {
-                    1 => Some(Verdict::Held { runs: NonZeroU64::MIN }),
+                    1 => Some(Verdict::Held { runs: NonZeroU64::MIN, skipped: None }),
                     2 => Some(Verdict::Inconclusive { reason: String::new() }),
                     3 => Some(Verdict::Refuted {
                         counterexample: Counterexample { evidence: EvidenceId::of(b"e"), detail: String::new() },
