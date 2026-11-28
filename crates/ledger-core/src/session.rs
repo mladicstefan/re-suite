@@ -9,9 +9,10 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{EvidenceId, EvidenceKind, HttpExchange, ToolRef, url_host_and_path};
+use crate::{Body, EvidenceId, EvidenceKind, HttpExchange, ToolRef, url_host_and_path};
 
 /// An address as the browser reported it, such as a URL. Never empty.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -124,6 +125,113 @@ pub struct Script<S = EvidenceId> {
     pub source_map: Option<SourceMap>,
 }
 
+/// Which way a message on a socket went: sent by the page, or received from the server.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Sent,
+    Received,
+}
+
+/// One message on a socket: a text message as it is, a binary one as base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Milliseconds from the moment the socket started to open.
+    pub at: u64,
+    pub direction: Direction,
+    pub payload: Body,
+}
+
+/// Evidence format for `EvidenceKind::Socket`: one WebSocket a page opened, and its
+/// messages in the order they went. Reading one checks its limits and that order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "SocketParts")]
+pub struct Socket {
+    /// The address it was opened at, such as `wss://chat.example/socket`.
+    pub address: Address,
+    /// The page that opened it. A worker's socket names the worker's script.
+    pub page: Address,
+    /// Milliseconds from the session's first request to the moment it started to open.
+    pub at: u64,
+    pub messages: Vec<Message>,
+    /// Messages the capture did not keep, being past a limit.
+    #[serde(default)]
+    pub dropped: u64,
+}
+
+#[derive(Deserialize)]
+struct SocketParts {
+    address: Address,
+    page: Address,
+    at: u64,
+    messages: Vec<Message>,
+    #[serde(default)]
+    dropped: u64,
+}
+
+impl TryFrom<SocketParts> for Socket {
+    type Error = String;
+    fn try_from(parts: SocketParts) -> Result<Self, String> {
+        let SocketParts {
+            address,
+            page,
+            at,
+            messages,
+            dropped,
+        } = parts;
+        if messages.len() > Self::MAX_MESSAGES {
+            let count = messages.len();
+            return Err(format!(
+                "a socket holds {count} messages, limit {}",
+                Self::MAX_MESSAGES
+            ));
+        }
+        let stored = |m: &Message| match &m.payload {
+            Body::Text(text) | Body::Base64(text) => text.len(),
+        };
+        if let Some(n) = (messages.iter()).position(|m| stored(m) > Self::MAX_MESSAGE) {
+            return Err(format!(
+                "message {} is over {} bytes",
+                n + 1,
+                Self::MAX_MESSAGE
+            ));
+        }
+        if !messages.is_sorted_by_key(|m| m.at) {
+            return Err("the messages are not in the order they went".into());
+        }
+        Ok(Self {
+            address,
+            page,
+            at,
+            messages,
+            dropped,
+        })
+    }
+}
+
+impl Socket {
+    /// The largest socket read, as stored.
+    pub const MAX: usize = 16 << 20;
+    /// The most messages one socket keeps.
+    pub const MAX_MESSAGES: usize = 100_000;
+    /// The largest message kept: its text, or its bytes in base64.
+    pub const MAX_MESSAGE: usize = 1 << 20;
+
+    /// A stored socket.
+    ///
+    /// # Errors
+    /// The bytes are over [`Socket::MAX`] or are not a socket within its limits.
+    pub fn read(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > Self::MAX {
+            let size = bytes.len();
+            return Err(format!("a socket is {size} bytes, limit {}", Self::MAX));
+        }
+        serde_json::from_slice(bytes).map_err(|why| format!("the socket does not read: {why}"))
+    }
+}
+
 /// What a session was captured with and what it was allowed to reach.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -145,11 +253,12 @@ pub enum CaptureLine {
     Session(Header),
     Exchange(Sent<HttpExchange>),
     Script(Script<String>),
+    Socket(Socket),
 }
 
-/// Evidence format for `EvidenceKind::Session`. The exchanges and the scripts' sources
-/// are evidence of their own, named here by id. Only [`Session::from_capture`] makes
-/// one, and reading one back checks what it checked: no host is both approved and
+/// Evidence format for `EvidenceKind::Session`. The exchanges, the scripts' sources and
+/// the sockets are evidence of their own, named here by id. Only [`Session::from_capture`]
+/// makes one, and reading one back checks what it checked: no host is both approved and
 /// blocked, and the exchanges are in the order they were sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Parts")]
@@ -158,6 +267,9 @@ pub struct Session {
     header: Header,
     exchanges: Vec<Sent>,
     scripts: BTreeSet<Script>,
+    /// Left out when empty, so a session from before sockets keeps its id.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    sockets: BTreeSet<EvidenceId>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +278,8 @@ struct Parts {
     header: Header,
     exchanges: Vec<Sent>,
     scripts: BTreeSet<Script>,
+    #[serde(default)]
+    sockets: BTreeSet<EvidenceId>,
 }
 
 impl TryFrom<Parts> for Session {
@@ -175,6 +289,7 @@ impl TryFrom<Parts> for Session {
             header,
             exchanges,
             scripts,
+            sockets,
         } = parts;
         if let Some(host) = header.approved.intersection(&header.blocked).next() {
             return Err(format!("{host} is both approved and blocked"));
@@ -186,6 +301,7 @@ impl TryFrom<Parts> for Session {
             header,
             exchanges,
             scripts,
+            sockets,
         })
     }
 }
@@ -200,6 +316,8 @@ pub struct Captured {
     pub exchanges: Vec<Vec<u8>>,
     /// Each script's source as `artifact` evidence, in the file's order.
     pub sources: Vec<Vec<u8>>,
+    /// Each socket as `socket` evidence, in the file's order.
+    pub sockets: Vec<Vec<u8>>,
 }
 
 impl Session {
@@ -225,13 +343,20 @@ impl Session {
         &self.scripts
     }
 
+    /// Every socket the pages opened on an approved host.
+    #[must_use]
+    pub const fn sockets(&self) -> &BTreeSet<EvidenceId> {
+        &self.sockets
+    }
+
     /// Every piece of evidence the record names, with the kind it is stored as: each
-    /// exchange as `http_exchange`, each script's source as `artifact`.
+    /// exchange as `http_exchange`, each script's source as `artifact`, each socket as `socket`.
     pub fn named(&self) -> impl Iterator<Item = (&EvidenceId, EvidenceKind)> {
         let exchanges =
             (self.exchanges.iter()).map(|sent| (&sent.exchange, EvidenceKind::HttpExchange));
         let sources = (self.scripts.iter()).map(|script| (&script.source, EvidenceKind::Artifact));
-        exchanges.chain(sources)
+        let sockets = (self.sockets.iter()).map(|socket| (socket, EvidenceKind::Socket));
+        exchanges.chain(sources).chain(sockets)
     }
 
     /// A stored record.
@@ -284,6 +409,7 @@ impl Session {
         };
         let (mut exchanges, mut sent) = (Vec::new(), Vec::new());
         let (mut sources, mut scripts) = (Vec::new(), BTreeSet::new());
+        let (mut sockets, mut socket_ids) = (Vec::new(), BTreeSet::new());
         for (n, line) in lines {
             match line? {
                 CaptureLine::Session(_) => {
@@ -296,7 +422,7 @@ impl Session {
                     stack,
                 }) => {
                     let (host, _) = url_host_and_path(&exchange.request.url);
-                    if !header.approved.iter().any(|a| a.eq_ignore_ascii_case(host)) {
+                    if !approves(&header, host) {
                         return Err(format!(
                             "line {n}: a request to {host}, which was not approved"
                         ));
@@ -325,6 +451,12 @@ impl Session {
                     });
                     sources.push(source);
                 }
+                CaptureLine::Socket(socket) => {
+                    let bytes =
+                        stored(&header, &socket).map_err(|why| format!("line {n}: {why}"))?;
+                    socket_ids.insert(EvidenceId::of(&bytes));
+                    sockets.push(bytes);
+                }
             }
         }
         sent.sort_by_key(|sent| sent.at);
@@ -332,6 +464,7 @@ impl Session {
             header,
             exchanges: sent,
             scripts,
+            sockets: socket_ids,
         })?;
         let record = serde_json::to_vec(&session).map_err(|why| why.to_string())?;
         if record.len() > Self::MAX {
@@ -343,8 +476,28 @@ impl Session {
             record,
             exchanges,
             sources,
+            sockets,
         })
     }
+}
+
+/// A socket of a capture file as it is stored: on an approved host, within [`Socket::MAX`].
+fn stored(header: &Header, socket: &Socket) -> Result<Vec<u8>, String> {
+    let (host, _) = url_host_and_path(socket.address.as_str());
+    if !approves(header, host) {
+        return Err(format!("a socket to {host}, which was not approved"));
+    }
+    let bytes = serde_json::to_vec(socket).map_err(|why| why.to_string())?;
+    if bytes.len() > Socket::MAX {
+        let size = bytes.len();
+        return Err(format!("a socket of {size} bytes, limit {}", Socket::MAX));
+    }
+    Ok(bytes)
+}
+
+/// Whether the person approved `host`, as an address writes it.
+fn approves(header: &Header, host: &str) -> bool {
+    header.approved.iter().any(|a| a.eq_ignore_ascii_case(host))
 }
 
 #[cfg(test)]
@@ -427,6 +580,84 @@ mod tests {
         Ok(())
     }
 
+    /// A socket as the capture tool writes it.
+    const SOCKET: &str = r#"{"socket": {"address": "wss://shop.example/socket", "page": "https://shop.example/", "at": 50, "messages": [{"at": 2, "direction": "sent", "payload": {"base64": "AQID"}}, {"at": 9, "direction": "received", "payload": {"text": "{\"type\": \"price\"}"}}], "dropped": 3}}"#;
+
+    #[test]
+    fn a_socket_is_evidence_of_its_own_with_its_messages() -> Result<(), String> {
+        let file = format!("{CAPTURE}{SOCKET}\n");
+        let captured = Session::from_capture(file.as_bytes())?;
+        let [stored] = captured.sockets.as_slice() else {
+            return Err(format!("{} sockets", captured.sockets.len()));
+        };
+        let id = EvidenceId::of(stored);
+        assert_eq!(captured.session.sockets(), &BTreeSet::from([id.clone()]));
+        assert!(
+            captured
+                .session
+                .named()
+                .any(|named| named == (&id, EvidenceKind::Socket))
+        );
+        let socket = Socket::read(stored)?;
+        let messages: Vec<(u64, Direction, &Body)> = (socket.messages.iter())
+            .map(|m| (m.at, m.direction, &m.payload))
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                (2, Direction::Sent, &Body::Base64("AQID".into())),
+                (
+                    9,
+                    Direction::Received,
+                    &Body::Text(r#"{"type": "price"}"#.into())
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                socket.address.as_str(),
+                socket.page.as_str(),
+                socket.at,
+                socket.dropped
+            ),
+            ("wss://shop.example/socket", "https://shop.example/", 50, 3)
+        );
+        assert_eq!(Session::read(&captured.record)?, captured.session);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_from_before_sockets_reads_as_the_same_bytes() -> Result<(), String> {
+        let before = r#"{"tool":{"id":"chromium","version":"158.0"},"approved":["shop.example"],"blocked":[],"exchanges":[{"exchange":"ab","at":0,"page":"https://shop.example/","stack":[]}],"scripts":[]}"#;
+        let session = Session::read(before.as_bytes())?;
+        assert!(session.sockets().is_empty());
+        let again = serde_json::to_string(&session).map_err(|e| e.to_string())?;
+        assert_eq!(again, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_socket_past_its_limits_is_refused() {
+        let socket = |messages: &str| {
+            format!(
+                r#"{{"address": "wss://shop.example/s", "page": "https://shop.example/", "at": 0, "messages": [{messages}]}}"#
+            )
+        };
+        let message = |at: u64, text: &str| {
+            format!(r#"{{"at": {at}, "direction": "sent", "payload": {{"text": "{text}"}}}}"#)
+        };
+        let many = vec![message(0, "x"); Socket::MAX_MESSAGES + 1].join(", ");
+        let large = message(0, &"x".repeat(Socket::MAX_MESSAGE + 1));
+        let shuffled = format!("{}, {}", message(9, "a"), message(1, "b"));
+        let refused: Vec<bool> = [many, large, shuffled]
+            .iter()
+            .map(|messages| Socket::read(socket(messages).as_bytes()).is_err())
+            .collect();
+        assert_eq!(refused, [true, true, true]);
+        assert!(Socket::read(socket(&message(0, "x")).as_bytes()).is_ok());
+        assert!(Socket::read(&vec![b' '; Socket::MAX + 1]).is_err());
+    }
+
     #[test]
     fn a_frame_names_the_byte_its_line_and_column_are_at() {
         // "€" is 3 bytes and one UTF-16 unit, "🛒" 4 bytes and two units.
@@ -506,6 +737,8 @@ mod tests {
             frame(r#"{"line": 1, "column": 1}"#),
             frame(r#"{"script": "https://shop.example/app.js", "line": 0, "column": 1}"#),
             first.replace(r#"["tracker.example"]"#, r#"["shop.example"]"#),
+            with(&SOCKET.replace("wss://shop.example", "wss://tracker.example")),
+            with(&SOCKET.replace(r#""at": 9"#, r#""at": 1"#)),
         ];
         let refused: Vec<String> = (broken.iter())
             .map(|file| match Session::from_capture(file.as_bytes()) {

@@ -32,16 +32,18 @@ Say which hosts you need and why. Ask for as few as the task needs.
 
 ## What comes back
 
-The tool prints the file it wrote, how many exchanges and scripts it holds, and the
-blocked hosts. When the person gives you the file, store it:
+The tool prints the file it wrote, how many exchanges, scripts and sockets it holds,
+and the blocked hosts. When the person gives you the file, store it:
 
 ```
 add_evidence kind=session path=<file>
 ```
 
-The reply counts the exchanges and scripts, lists the approved and blocked hosts,
-and names the session's evidence. Each exchange is now `http_exchange` evidence and
-each script's source is `artifact` evidence, named in the session by id.
+The reply counts the exchanges, scripts and sockets, lists the approved and blocked
+hosts, and names the session's evidence. Each exchange is now `http_exchange` evidence,
+each script's source is `artifact` evidence and each WebSocket is `socket` evidence,
+named in the session by id. A socket to a host that was not approved was never opened;
+its host is listed as blocked.
 
 ## What to do next
 

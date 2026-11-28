@@ -9,7 +9,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, ensure};
-use ledger_core::session::{self, Address, CaptureLine, Frame, Script, Sent, SourceMap};
+use ledger_core::session::{
+    self, Address, CaptureLine, Direction, Frame, Message, Script, Sent, Socket, SourceMap,
+};
 use ledger_core::{Body, Header, HttpExchange, HttpRequest, HttpResponse, Session, ToolRef};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -137,12 +139,13 @@ pub fn capture(
         ),
     };
     Ok(format!(
-        "wrote {}: {} exchanges and {} scripts in {:.0?}{unsettled}{report}\n\
+        "wrote {}: {} exchanges, {} scripts and {} sockets in {:.0?}{unsettled}{report}\n\
          blocked hosts: {blocked}\n\
          give it to the agent as `session` evidence",
         args.out.display(),
         captured.session.exchanges().len(),
         captured.session.scripts().len(),
+        captured.session.sockets().len(),
         started.elapsed(),
     ))
 }
@@ -175,6 +178,18 @@ struct Hop {
     response: Option<HttpResponse>,
 }
 
+/// A WebSocket on an approved host, as the browser reported it.
+struct Opening {
+    address: String,
+    page: Option<Address>,
+    /// When it started to open, in seconds on the browser's clock; `None` until then.
+    opened: Option<f64>,
+    messages: Vec<Message>,
+    /// Bytes its messages take as stored.
+    bytes: usize,
+    dropped: u64,
+}
+
 /// What the reply to a command fills in.
 enum Pending {
     /// A command the tool waits on.
@@ -203,6 +218,10 @@ struct Recorder {
     held: usize,
     /// Bodies and sources not read because the budget was spent.
     left_out: usize,
+    /// Sockets on approved hosts, by the browser's id for each.
+    sockets: BTreeMap<String, Opening>,
+    /// The page each session shows, or the script a worker's session runs.
+    documents: BTreeMap<String, Address>,
 }
 
 impl Recorder {
@@ -220,6 +239,8 @@ impl Recorder {
             loaded: BTreeSet::new(),
             held: 0,
             left_out: 0,
+            sockets: BTreeMap::new(),
+            documents: BTreeMap::new(),
         }
     }
 
@@ -410,6 +431,22 @@ impl Recorder {
             "Page.loadEventFired" => {
                 self.loaded.insert(session);
             }
+            "Page.frameNavigated" => {
+                let navigated: Navigated = read(params)?;
+                let page = Address::new(navigated.frame.url);
+                if let (None, Ok(page)) = (navigated.frame.parent_id, page) {
+                    self.documents.insert(session, page);
+                }
+            }
+            "Network.webSocketCreated" => self.socket(&session, read(params)?),
+            "Network.webSocketWillSendHandshakeRequest" => {
+                let opening: SocketEvent = read(params)?;
+                if let Some(socket) = self.sockets.get_mut(&opening.request_id) {
+                    socket.opened.get_or_insert(opening.timestamp);
+                }
+            }
+            "Network.webSocketFrameSent" => self.message(Direction::Sent, read(params)?),
+            "Network.webSocketFrameReceived" => self.message(Direction::Received, read(params)?),
             _ => {}
         }
         Ok(())
@@ -503,10 +540,70 @@ impl Recorder {
                 self.pending.insert(id, Pending::Fence(session.clone()));
             }
         }
+        if let Ok(document) = Address::new(attached.target_info.url) {
+            self.documents.insert(session.clone(), document);
+        }
         if attached.target_info.kind == "page" {
             self.pages.insert(attached.target_info.target_id, session);
         }
         Ok(())
+    }
+
+    /// A socket a page is about to open. One to a host nobody approved is listed as
+    /// blocked, and no name but an approved host and port resolves, so it never connects.
+    fn socket(&mut self, session: &str, created: Created) {
+        if !self.approves(&created.url) {
+            let (host, _) = ledger_core::url_host_and_path(&created.url);
+            if !host.is_empty() {
+                self.blocked.insert(host.to_ascii_lowercase());
+            }
+            return;
+        }
+        let socket = Opening {
+            address: created.url,
+            page: self.documents.get(session).cloned(),
+            opened: None,
+            messages: Vec::new(),
+            bytes: 0,
+            dropped: 0,
+        };
+        self.sockets.insert(created.request_id, socket);
+    }
+
+    /// Keeps a message on a socket while it is within the socket's limits and the
+    /// capture's budget, and counts it as dropped otherwise.
+    fn message(&mut self, direction: Direction, frame: FrameEvent) {
+        let Some(socket) = self.sockets.get_mut(&frame.request_id) else {
+            return;
+        };
+        // 1 is text and 2 binary; the browser reports no other kind as a message.
+        let payload = match frame.response.opcode {
+            1 => Body::Text(frame.response.payload_data),
+            2 => Body::Base64(frame.response.payload_data),
+            _ => return,
+        };
+        let opened = *socket.opened.get_or_insert(frame.timestamp);
+        let message = Message {
+            at: millis(frame.timestamp - opened),
+            direction,
+            payload,
+        };
+        let size = serde_json::to_vec(&message).map_or(usize::MAX, |bytes| bytes.len() + 1);
+        let page = socket.page.as_ref().map_or(0, |page| page.as_str().len());
+        // Room for the rest of the socket as stored, its addresses written out twice over.
+        let room = Socket::MAX.saturating_sub(2 * (socket.address.len() + page) + 256);
+        let (Body::Text(stored) | Body::Base64(stored)) = &message.payload;
+        if socket.messages.len() >= Socket::MAX_MESSAGES
+            || stored.len() > Socket::MAX_MESSAGE
+            || socket.bytes.saturating_add(size) > room
+            || self.held >= BUDGET
+        {
+            socket.dropped += 1;
+            return;
+        }
+        socket.bytes += size;
+        self.held += size;
+        socket.messages.push(message);
     }
 
     fn paused(
@@ -604,10 +701,15 @@ impl Recorder {
     }
 
     fn report(&self) -> String {
-        match self.left_out {
+        let left_out = match self.left_out {
             0 => String::new(),
             n => format!("; {n} bodies and sources left out, the capture being at its size limit"),
-        }
+        };
+        let dropped = match self.sockets.values().map(|socket| socket.dropped).sum() {
+            0_u64 => String::new(),
+            n => format!("; {n} socket messages left out, past a limit"),
+        };
+        left_out + &dropped
     }
 
     /// The capture file: the session line, every exchange on an approved host in the
@@ -664,13 +766,25 @@ impl Recorder {
             blocked: self.blocked,
         };
         let exchanges = hops.into_iter().map(|(at, mut sent)| {
-            let since = Duration::try_from_secs_f64(at - first).unwrap_or_default();
-            sent.at = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
+            sent.at = millis(at - first);
             CaptureLine::Exchange(sent)
+        });
+        // A socket that never started to open sent nothing.
+        let sockets = self.sockets.into_values().filter_map(|mut socket| {
+            let address = Address::new(socket.address).ok()?;
+            socket.messages.sort_by_key(|m| m.at);
+            Some(CaptureLine::Socket(Socket {
+                page: socket.page.unwrap_or_else(|| address.clone()),
+                address,
+                at: millis(socket.opened? - first),
+                messages: socket.messages,
+                dropped: socket.dropped,
+            }))
         });
         let lines = std::iter::once(CaptureLine::Session(header))
             .chain(exchanges)
-            .chain(self.scripts.into_iter().map(CaptureLine::Script));
+            .chain(self.scripts.into_iter().map(CaptureLine::Script))
+            .chain(sockets);
         let mut file = Vec::new();
         for line in lines {
             serde_json::to_writer(&mut file, &line)?;
@@ -678,6 +792,12 @@ impl Recorder {
         }
         Ok(file)
     }
+}
+
+/// Seconds on the browser's clock as whole milliseconds; none if negative.
+fn millis(seconds: f64) -> u64 {
+    let since = Duration::try_from_secs_f64(seconds).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn read<T: DeserializeOwned>(params: Value) -> anyhow::Result<T> {
@@ -739,6 +859,51 @@ struct TargetInfo {
     target_id: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct Navigated {
+    frame: NavigatedFrame,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NavigatedFrame {
+    url: String,
+    parent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Created {
+    request_id: String,
+    url: String,
+}
+
+/// An event about a socket that says only when.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SocketEvent {
+    request_id: String,
+    timestamp: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FrameEvent {
+    request_id: String,
+    timestamp: f64,
+    response: WireFrame,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireFrame {
+    opcode: u8,
+    #[serde(default)]
+    payload_data: String,
 }
 
 #[derive(Deserialize)]
@@ -945,6 +1110,164 @@ mod tests {
             "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// A WebSocket server on a loopback address. It counts every connection made to it,
+    /// and on each socket reads `reads` messages, then sends `replies`.
+    fn socket_server(
+        ip: &str,
+        reads: usize,
+        replies: Vec<tungstenite::Message>,
+    ) -> std::io::Result<Site> {
+        let listener = TcpListener::bind((ip, 0))?;
+        let site = Site {
+            port: listener.local_addr()?.port(),
+            asked: Arc::default(),
+            connections: Arc::default(),
+        };
+        let connections = Arc::clone(&site.connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let replies = replies.clone();
+                std::thread::spawn(move || -> tungstenite::Result<()> {
+                    let mut socket = tungstenite::accept(stream).map_err(|e| match e {
+                        tungstenite::HandshakeError::Failure(e) => e,
+                        tungstenite::HandshakeError::Interrupted(_) => {
+                            tungstenite::Error::ConnectionClosed
+                        }
+                    })?;
+                    for _ in 0..reads {
+                        socket.read()?;
+                    }
+                    for reply in replies {
+                        socket.send(reply)?;
+                    }
+                    // Open until the browser goes.
+                    loop {
+                        socket.read()?;
+                    }
+                });
+            }
+        });
+        Ok(site)
+    }
+
+    /// Captures `page` served at `/` of a loopback site, with the site and `also` approved.
+    fn capture_page(
+        page: String,
+        also: &[String],
+    ) -> anyhow::Result<(String, String, session::Captured)> {
+        let chromium = std::env::var_os(CHROMIUM).with_context(|| {
+            format!("`{CHROMIUM}` is not set: run the tests inside `nix develop`")
+        })?;
+        let site = serve(vec![("/", "text/html", page)])?;
+        let shop = format!("127.0.0.1:{}", site.port);
+        let dir = tempfile::tempdir()?;
+        let args = Args {
+            hosts: [shop.clone()]
+                .into_iter()
+                .chain(also.iter().cloned())
+                .collect(),
+            headed: false,
+            out: dir.path().join("shop.session"),
+            addresses: vec![format!("http://{shop}/")],
+        };
+        let told = capture(
+            &args,
+            Some(|_: &str| Ok(format!("{shop}\n"))),
+            Some(chromium),
+        )?;
+        let captured =
+            Session::from_capture(&std::fs::read(&args.out)?).map_err(anyhow::Error::msg)?;
+        Ok((shop, told, captured))
+    }
+
+    #[test]
+    fn a_session_keeps_each_socket_and_its_messages_in_order() -> anyhow::Result<()> {
+        use tungstenite::Message as Ws;
+        let replies = vec![
+            Ws::text(r#"{"type": "price", "price": 101.5}"#),
+            Ws::binary(vec![9, 8]),
+            Ws::text(r#"{"type": "pong"}"#),
+        ];
+        let server = socket_server("127.0.0.1", 3, replies)?;
+        let chat = format!("127.0.0.1:{}", server.port);
+        let page = format!(
+            r#"<html><body><script>
+const socket = new WebSocket("ws://{chat}/socket");
+socket.onopen = () => {{
+  socket.send(JSON.stringify({{type: "subscribe", channel: "prices"}}));
+  socket.send(new Uint8Array([1, 2, 3]));
+  socket.send(JSON.stringify({{type: "ping"}}));
+}};
+</script></body></html>"#
+        );
+        let (shop, told, captured) = capture_page(page, std::slice::from_ref(&chat))?;
+        assert!(told.contains("and 1 sockets"), "{told}");
+        let [stored] = captured.sockets.as_slice() else {
+            anyhow::bail!("{} sockets", captured.sockets.len());
+        };
+        assert_eq!(
+            captured.session.sockets(),
+            &BTreeSet::from([EvidenceId::of(stored)])
+        );
+        let socket = Socket::read(stored).map_err(anyhow::Error::msg)?;
+        assert_eq!(socket.address.as_str(), format!("ws://{chat}/socket"));
+        assert_eq!(socket.page.as_str(), format!("http://{shop}/"));
+        let messages: Vec<(Direction, Body)> = (socket.messages.iter())
+            .map(|m| (m.direction, m.payload.clone()))
+            .collect();
+        let text = |t: &str| Body::Text(t.into());
+        assert_eq!(
+            messages,
+            [
+                (
+                    Direction::Sent,
+                    text(r#"{"type":"subscribe","channel":"prices"}"#)
+                ),
+                (Direction::Sent, Body::Base64("AQID".into())),
+                (Direction::Sent, text(r#"{"type":"ping"}"#)),
+                (
+                    Direction::Received,
+                    text(r#"{"type": "price", "price": 101.5}"#)
+                ),
+                (Direction::Received, Body::Base64("CQg=".into())),
+                (Direction::Received, text(r#"{"type": "pong"}"#)),
+            ]
+        );
+        assert_eq!(socket.dropped, 0);
+        Ok(())
+    }
+
+    /// The protocol holds no socket for approval: what stops one is that no host but an
+    /// approved host and port resolves. Both an IP that was not approved and another
+    /// port of an approved IP are tried.
+    #[test]
+    fn a_socket_to_a_host_nobody_approved_is_never_opened() -> anyhow::Result<()> {
+        let other_port = socket_server("127.0.0.1", 0, Vec::new())?;
+        let other_ip = socket_server("127.0.0.2", 0, Vec::new())?;
+        let (a, b) = (
+            format!("127.0.0.1:{}", other_port.port),
+            format!("127.0.0.2:{}", other_ip.port),
+        );
+        let page = format!(
+            r#"<html><body><script>new WebSocket("ws://{a}/socket"); new WebSocket("ws://{b}/socket");</script></body></html>"#
+        );
+        let (_, told, captured) = capture_page(page, &[])?;
+        let contacted = (
+            other_port.connections.load(Ordering::SeqCst),
+            other_ip.connections.load(Ordering::SeqCst),
+        );
+        assert_eq!(
+            contacted,
+            (0, 0),
+            "a host that was not approved was contacted"
+        );
+        assert_eq!(captured.session.header().blocked, BTreeSet::from([a, b]));
+        assert!(captured.sockets.is_empty() && captured.session.sockets().is_empty());
+        assert!(told.contains("and 0 sockets"), "{told}");
+        Ok(())
     }
 
     /// The page's script. The test reads the lines of its calls from here.

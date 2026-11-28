@@ -148,10 +148,25 @@ impl Browser {
 /// own traffic (updates, sync, reports) turned off, and with no host but the approved
 /// ones resolvable.
 fn flags(profile: &Path, approved: &BTreeSet<String>, headed: bool) -> Vec<OsString> {
-    let names: BTreeSet<&str> = approved.iter().map(|host| hostname(host)).collect();
-    let rules = (names.iter()).fold(String::from("MAP * ~NOTFOUND"), |rules, name| {
-        format!("{rules}, EXCLUDE {name}")
-    });
+    // The first rule that matches a host and port is used: each approved port maps its
+    // host to itself, and anything else, another port of it too, to nothing. `EXCLUDE`
+    // would not do, since it lets every port of a host through, and the protocol holds
+    // no WebSocket for approval. A host written without a port is approved on 80 and 443.
+    let rules: Vec<String> = (approved.iter())
+        .flat_map(|host| {
+            let name = hostname(host);
+            let ports = if name == host.as_str() {
+                vec![format!("{name}:80"), format!("{name}:443")]
+            } else {
+                vec![host.clone()]
+            };
+            ports
+                .into_iter()
+                .map(move |port| format!("MAP {port} {name}"))
+        })
+        .chain([String::from("MAP * ~NOTFOUND")])
+        .collect();
+    let rules = rules.join(", ");
     let mut dir = OsString::from("--user-data-dir=");
     dir.push(profile);
     let fixed = [
@@ -221,7 +236,9 @@ mod tests {
             .find_map(|f| f.to_str()?.strip_prefix("--host-resolver-rules="));
         assert_eq!(
             rules,
-            Some("MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE shop.example")
+            Some(
+                "MAP 127.0.0.1:8080 127.0.0.1, MAP shop.example:80 shop.example, MAP shop.example:443 shop.example, MAP * ~NOTFOUND"
+            )
         );
         assert!(flags.iter().any(|f| f == "--headless=new"));
         let headed = super::flags(Path::new("/tmp/p"), &approved, true);

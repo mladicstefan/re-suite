@@ -1399,8 +1399,8 @@ fn read_whole(path: &str, max: u64) -> Result<Vec<u8>, Rejection> {
 }
 
 /// Stores a capture file from `ledger-capture web`: each exchange as `http_exchange`
-/// evidence, each script's source as `artifact`, then the session record that names
-/// them by id. A file that is not a capture records nothing.
+/// evidence, each script's source as `artifact`, each socket as `socket`, then the
+/// session record that names them by id. A file that is not a capture records nothing.
 fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
     let bytes = read_whole(path, Session::MAX_CAPTURE as u64)?;
     let captured = Session::from_capture(&bytes).map_err(|why| {
@@ -1432,6 +1432,9 @@ fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
     for source in &captured.sources {
         store.add_evidence(EvidenceKind::Artifact, source)?;
     }
+    for socket in &captured.sockets {
+        store.add_evidence(EvidenceKind::Socket, socket)?;
+    }
     let id = store.add_evidence(EvidenceKind::Session, &captured.record)?;
     let after = store.snapshot();
     let header = session.header();
@@ -1444,12 +1447,13 @@ fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
         ),
     };
     let body = format!(
-        "imported a session by {} {}: exchanges {}, scripts {}, new pieces of evidence {}\n\
+        "imported a session by {} {}: exchanges {}, scripts {}, sockets {}, new pieces of evidence {}\n\
          approved hosts: {}\nblocked hosts: {blocked}\nevidence {}",
         header.tool.id,
         header.tool.version,
         session.exchanges().len(),
         session.scripts().len(),
+        session.sockets().len(),
         after.seq - before,
         list(&header.approved),
         short(id.as_str()),
@@ -1480,6 +1484,10 @@ pub fn add_evidence(store: &Store, kind: EvidenceKind, path: &str) -> Result<Str
         EvidenceKind::CodeFacts => Some((
             "Code facts are made only by the ast-grep tool, from a source tree in this ledger.",
             "Nothing was recorded. Call add_evidence kind=code_facts tool=ast-grep inputs=[<tree id>].",
+        )),
+        EvidenceKind::Socket => Some((
+            "A socket comes only from the session a person captured it in.",
+            "Nothing was recorded. Give the capture file with add_evidence kind=session.",
         )),
         _ => None,
     };
@@ -1585,6 +1593,7 @@ mod tests {
     use super::*;
     use crate::runner::FINGERPRINT;
     use ledger_checkers::rizin_facts;
+    use ledger_core::session::Socket;
     use ledger_core::{ClaimKind, MemoryLayout, RequestSignature, SigAlgorithm, SigEncoding};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -2175,6 +2184,7 @@ mod tests {
 {"exchange": {"at": 31, "page": "https://shop.example/", "exchange": {"request": {"method": "GET", "url": "https://shop.example/app.js"}, "response": {"status": 200, "body": {"text": "fetch('/api/cart?token=s3cret')"}}}}}
 {"script": {"address": "https://shop.example/app.js", "source": "fetch('/api/cart?token=s3cret')", "source_map": "inline"}}
 {"exchange": {"at": 40, "page": "https://shop.example/", "stack": [{"script": "https://shop.example/app.js", "line": 1, "column": 1}], "exchange": {"request": {"method": "GET", "url": "https://shop.example/api/cart?token=s3cret"}, "response": {"status": 200, "body": {"text": "{\"items\": []}"}}}}}
+{"socket": {"address": "wss://shop.example/live", "page": "https://shop.example/", "at": 45, "messages": [{"at": 1, "direction": "sent", "payload": {"text": "{\"type\": \"hello\"}"}}]}}
 "#;
 
     /// The full id of the evidence a reply names on its last line.
@@ -2222,6 +2232,10 @@ mod tests {
         );
         let source = store.evidence(&script.source)?.ok_or("no source")?;
         assert_eq!(&source[..], b"fetch('/api/cart?token=s3cret')");
+        let socket = session.sockets().first().ok_or("no socket")?;
+        assert_eq!(ledger.evidence_kind(socket), Some(EvidenceKind::Socket));
+        let socket = Socket::read(&store.evidence(socket)?.ok_or("no socket")?)?;
+        assert_eq!(socket.address.as_str(), "wss://shop.example/live");
         Ok(())
     }
 
@@ -2290,6 +2304,10 @@ mod tests {
         say(
             "its script stored as a secret already",
             add_evidence(&other, EvidenceKind::Session, &path),
+        );
+        say(
+            "a socket given alone",
+            add_evidence(&store, EvidenceKind::Socket, &path),
         );
         assert_eq!(
             (store.snapshot().seq, other.snapshot().seq),

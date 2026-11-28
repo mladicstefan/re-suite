@@ -155,8 +155,11 @@ Every new `ClaimKind` variant needs all four, in the same change:
   `web` share one gate. Chromium is found by `LEDGER_TOOL_CHROMIUM`, gets a new
   profile and the cache off, and keeps the person's environment (a window needs
   their display). A request to any other host is refused before it is sent, by the
-  protocol's fetch interception on every page, and no other host name resolves; the
-  refused hosts are listed in the session, never fetched.
+  protocol's fetch interception on every page, and no host and port but the approved
+  ones resolves (`--host-resolver-rules`, one `MAP` per approved port; `EXCLUDE` would
+  pass every port). The protocol holds no WebSocket for approval, so the resolver is
+  what stops a socket to another host or port. The refused hosts are listed in the
+  session, never fetched.
 - A real host's name is given at run time only. Tests serve their own site on
   loopback, and no file in the repository names a real target.
 

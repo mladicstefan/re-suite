@@ -1207,6 +1207,8 @@ pub enum EvidenceKind {
     SourceTree,
     /// The calls a pattern search found in one source tree, as [`CodeFacts`].
     CodeFacts,
+    /// One WebSocket of a session and its messages, as [`session::Socket`].
+    Socket,
 }
 
 /// One function an analysis tool recovered.
