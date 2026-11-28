@@ -92,6 +92,17 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - The same ledger gives the same bytes. A test runs the validator the flake pins
   (`LEDGER_TEST_OPENAPI`) on the export.
 
+## A rerun reports and records nothing
+- `ledger_checkers::rerun` replays the held claims on the captures of a new build and
+  says what became of each: holds, failed with the capture that refutes it, moved, or
+  no capture. It writes no event. One refuted verdict refutes a claim for good, so a
+  new build's captures must never become a verdict on a claim that held on its own;
+  a verdict per build needs contexts (Phase 3).
+- `ledger-cli --rerun-har` or `--rerun-snapshots`, and `ask about=changes` (on the
+  newer session's exchanges alone), are its callers. Never add another way to rerun.
+- It replays claims about HTTP exchanges and snapshots. A `message_schema` claim is
+  not rerun; `ask about=changes` counts it with the claims about other evidence.
+
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and
   the CLI never do; a checker reads what a tool printed from stored evidence. The

@@ -3,6 +3,7 @@
 //! `cargo run --release -p ledger-bench [-- <new or empty dir on the disk to measure>]`
 //! Prints a Markdown table and exits non-zero if a budget is broken.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::error::Error;
 use std::num::NonZeroU64;
@@ -12,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ledger_checkers::covered;
+use ledger_checkers::rerun::{Build, Outcome, rerun};
+use ledger_core::changes::{Side, compare};
 use ledger_core::traffic::{Indexed, group};
 use ledger_core::{
     Body, Claim, ClaimId, ClaimKind, Event, FieldLayout, Header, HttpExchange, HttpRequest,
@@ -290,6 +293,7 @@ fn main() -> Res {
     storage_rows(&mut report, dir, &ids)?;
     interactive_rows(&mut report, dir, &ids[..MEDIUM])?;
     uncovered_rows()?;
+    changes_rows()?;
     clean(dir, created)?;
     if report.broken {
         return Err("a budget is broken".into());
@@ -609,6 +613,77 @@ fn uncovered_rows() -> Res {
         &format!(
             "{:.1?}, median of 5, range {:.1?} to {:.1?}; grouping {:.1?}, coverage {:.1?}",
             total[2], total[0], total[4], grouping[2], covering[2]
+        ),
+    );
+    Ok(())
+}
+
+/// What `ask about=changes` computes once it has read the index and the newer
+/// session's captures: the two sessions of 10,000 exchanges compared, then 200 held
+/// claims replayed on the newer one. The newer build moved its API from `/v1` to `/v2`.
+/// Scripts are left out: a session has tens of them, not thousands.
+fn changes_rows() -> Res {
+    let (older, stored) = traffic();
+    let moved: Vec<HttpExchange> = (stored.into_iter())
+        .map(|mut exchange| {
+            exchange.request.url = exchange.request.url.replace("/v1/", "/v2/");
+            exchange
+        })
+        .collect();
+    let newer: Vec<Indexed> = moved.iter().map(Indexed::of).collect();
+    let mut ledger = Ledger::default();
+    for kind in standing() {
+        let claim = admit(Claim {
+            kind,
+            premises: [].into(),
+        })?;
+        let id = claim.get().id()?;
+        ledger.apply(Event::Proposed { claim })?;
+        ledger.apply(held(&id))?;
+    }
+    let mut build = Build::default();
+    build.add_exchanges(moved);
+    let (none, trees) = (BTreeSet::default(), BTreeMap::default());
+    let side = |captured| Side {
+        captured,
+        scripts: &none,
+        sockets: &[],
+        trees: &trees,
+        technologies: None,
+    };
+    let (mut comparing, mut rerunning) = (Vec::new(), Vec::new());
+    let (mut differ, mut outcomes) = (0, [0; 5]);
+    for _ in 0..5 {
+        let start = Instant::now();
+        let found = compare(side(&older), side(&newer));
+        comparing.push(start.elapsed());
+        let start = Instant::now();
+        let rows = rerun(&ledger, &build, Duration::from_secs(5));
+        rerunning.push(start.elapsed());
+        differ = found.endpoints.only_older.len() + found.endpoints.only_newer.len();
+        outcomes = [0; 5];
+        for row in rows {
+            outcomes[match row.outcome {
+                Outcome::Holds { .. } => 0,
+                Outcome::Failed { .. } => 1,
+                Outcome::Moved { .. } => 2,
+                Outcome::NoEvidence => 3,
+                Outcome::Unknown { .. } => 4,
+            }] += 1;
+        }
+    }
+    assert_eq!(differ, 2, "the items moved to /v2 and nothing else did");
+    let median = |runs: &mut Vec<Duration>| {
+        runs.sort();
+        (runs[2], runs[0], runs[4])
+    };
+    let (compared, replayed) = (median(&mut comparing), median(&mut rerunning));
+    let [holds, failed, moved, none, unknown] = outcomes;
+    row(
+        "`ask about=changes` after the captures are read: two sessions of 10,000 exchanges, 200 held claims replayed on the newer",
+        &format!(
+            "comparison {:.1?}, range {:.1?} to {:.1?}; rerun {:.1?}, range {:.1?} to {:.1?}; median of 5; {holds} hold, {failed} fail, {moved} moved, {none} no capture, {unknown} unknown",
+            compared.0, compared.1, compared.2, replayed.0, replayed.1, replayed.2
         ),
     );
     Ok(())

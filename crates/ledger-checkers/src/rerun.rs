@@ -13,7 +13,7 @@ use ledger_core::{
     Verdict, admit, url_host_and_path,
 };
 
-use crate::{Raw, check_claim, is_about};
+use crate::{Raw, check_claim, endpoint_of, is_about};
 
 /// The captures of one build, sorted by what they can be evidence for.
 #[derive(Default)]
@@ -32,6 +32,14 @@ impl Build {
                 self.exchanges
                     .push((EvidenceId::of(&bytes), bytes, exchange));
             }
+        }
+    }
+
+    /// Adds a captured exchange as a ledger stores it: its id and its bytes. Bytes that
+    /// do not read as an exchange are left out, as no check could read them either.
+    pub fn add_stored(&mut self, id: EvidenceId, bytes: Vec<u8>) {
+        if let Ok(exchange) = serde_json::from_slice(&bytes) {
+            self.exchanges.push((id, bytes, exchange));
         }
     }
 
@@ -63,10 +71,19 @@ impl Build {
                     .map(|(id, bytes)| (id.clone(), EvidenceKind::MemorySnapshot, &bytes[..]))
                     .collect()
             }
-            _ => (self.exchanges.iter())
-                .filter(|(_, _, exchange)| is_about(claim, exchange))
-                .map(|(id, bytes, _)| (id.clone(), EvidenceKind::HttpExchange, &bytes[..]))
-                .collect(),
+            _ => {
+                // The request line rules most captures out, with the endpoint read once;
+                // `is_about` decides the rest.
+                let line = endpoint_of(claim).and_then(|e| Endpoint::parse(e).ok());
+                let line = |e: &HttpExchange| {
+                    (line.as_ref())
+                        .is_some_and(|l| l.matches_line(&e.request.method, &e.request.url))
+                };
+                (self.exchanges.iter())
+                    .filter(|(_, _, exchange)| line(exchange) && is_about(claim, exchange))
+                    .map(|(id, bytes, _)| (id.clone(), EvidenceKind::HttpExchange, &bytes[..]))
+                    .collect()
+            }
         };
         // A signature claim is checked with its key, if this build was given it.
         if let (ClaimKind::RequestSignature(s), false) = (claim, evidence.is_empty())
@@ -202,10 +219,13 @@ fn moved_endpoint(
     let mut candidates: BTreeMap<String, usize> = BTreeMap::new();
     for (_, _, exchange) in &build.exchanges {
         let (seen_host, seen_path) = url_host_and_path(&exchange.request.url);
-        let seen: Vec<&str> = seen_path.split('/').collect();
-        if !exchange.request.method.eq_ignore_ascii_case(method) || seen.len() != template.len() {
+        // Ruled out before anything is allocated: most captures are of other shapes.
+        if !exchange.request.method.eq_ignore_ascii_case(method)
+            || seen_path.split('/').count() != template.len()
+        {
             continue;
         }
+        let seen: Vec<&str> = seen_path.split('/').collect();
         // Variable segments stay variable; literal ones take what the new build has.
         let variable = |segment: &str| segment.starts_with('{') && segment.ends_with('}');
         let segments = template.iter().zip(&seen);
@@ -256,8 +276,11 @@ fn moved_endpoint(
 pub enum Outcome {
     /// It holds on this many captures of the new build.
     Holds { runs: u64 },
-    /// A capture of the new build contradicts it.
-    Failed { detail: String },
+    /// A capture of the new build contradicts it: the counterexample's evidence and detail.
+    Failed {
+        evidence: EvidenceId,
+        detail: String,
+    },
     /// It no longer holds as written, or has no captures, but the same claim holds
     /// somewhere near: at shifted offsets or under another endpoint. `to` says where.
     /// This is a suggestion for a new claim; nothing is filed.
@@ -291,6 +314,7 @@ pub fn rerun<'l>(ledger: &'l Ledger, build: &Build, limit: Duration) -> Vec<Row<
                 Ok(Verdict::Held { runs }) => Outcome::Holds { runs: runs.get() },
                 Ok(Verdict::Refuted { counterexample }) => {
                     let failed = Outcome::Failed {
+                        evidence: counterexample.evidence,
                         detail: counterexample.detail,
                     };
                     shifted_layout(id, &claim.kind, &evidence, limit).unwrap_or(failed)
@@ -400,6 +424,12 @@ mod tests {
         let unchecked = file(&mut ledger, header("NOPE"), false)?;
 
         let mut build = Build::default();
+        let ranked = exchange(
+            "https://game.example/score",
+            200,
+            &serde_json::json!({"position": 4}),
+        );
+        let ranked_id = EvidenceId::of(&serde_json::to_vec(&ranked)?);
         build.add_exchanges([
             exchange(
                 "https://game.example/profile/7",
@@ -416,11 +446,7 @@ mod tests {
                 404,
                 &serde_json::json!({"error": "gone"}),
             ),
-            exchange(
-                "https://game.example/score",
-                200,
-                &serde_json::json!({"position": 4}),
-            ),
+            ranked,
             exchange(
                 "https://game.example/assets/app.js",
                 200,
@@ -438,8 +464,9 @@ mod tests {
         };
         // The 404 and the script are not about the profile claim, so two captures count.
         assert_eq!(outcome(&profile), Some(Outcome::Holds { runs: 2 }));
+        // The capture that contradicts it is named by the id it is stored under.
         assert!(
-            matches!(outcome(&score), Some(Outcome::Failed { detail }) if detail.contains("rank"))
+            matches!(outcome(&score), Some(Outcome::Failed { evidence, detail }) if detail.contains("rank") && evidence == ranked_id)
         );
         assert_eq!(outcome(&shop), Some(Outcome::NoEvidence));
         assert_eq!(outcome(&save), Some(Outcome::Holds { runs: 1 }));

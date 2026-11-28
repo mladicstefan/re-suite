@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use ledger_checkers::rerun::{Build, Outcome, rerun};
 use ledger_checkers::{
     CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
     har_exchanges, is_about, socket_is_about,
@@ -989,9 +990,88 @@ fn changes(
             calls.join(" and ")
         );
     }
+    out.push_str(&rerun_rows(store, ledger, &records[1], &mut rows)?);
     out.push_str(&page_of(&rows, after)?);
-    out.push_str("next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common");
+    out.push_str("next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common. The rerun recorded nothing: a claim it refutes still holds on the captures it was checked on");
     Ok(stamp(snapshot, &out))
+}
+
+/// The rows of what became of each held claim about HTTP exchanges when it is replayed on
+/// the captures of the session `newer` alone, and the line that counts them. As every
+/// rerun, it records nothing: a claim's status stays what its own checks made it.
+fn rerun_rows(
+    store: &Store,
+    ledger: &Ledger,
+    newer: &Session,
+    rows: &mut Vec<Row>,
+) -> Result<String, Rejection> {
+    let mut build = Build::default();
+    for sent in newer.exchanges() {
+        if let Some(bytes) = store.evidence(&sent.exchange)? {
+            build.add_stored(sent.exchange.clone(), bytes.to_vec());
+        }
+    }
+    for (_, claim) in ledger.claims() {
+        if let ClaimKind::RequestSignature(signature) = &claim.kind
+            && let Some(key) = store.evidence(&signature.key)?
+        {
+            build.add_secret(signature.key.clone(), key.to_vec());
+        }
+    }
+    let (mut counts, mut other) = ([0_usize; 5], 0);
+    for replayed in rerun(ledger, &build, CHECK_LIMIT) {
+        // A claim about snapshots, binaries, technologies, code or socket messages has no
+        // exchange to replay.
+        if endpoint_of(&replayed.claim.kind).is_none() {
+            other += 1;
+            continue;
+        }
+        let on = |runs: u64| match runs {
+            1 => "on 1 capture".to_owned(),
+            n => format!("on {n} captures"),
+        };
+        let (n, label, how) = match replayed.outcome {
+            Outcome::Holds { runs } => (0, "holds", on(runs)),
+            Outcome::Failed { evidence, detail } => (
+                1,
+                "refuted",
+                format!("by {}: {detail}", short(evidence.as_str())),
+            ),
+            Outcome::Moved { to, runs } => (2, "moved", format!("{to}, {}", on(runs))),
+            Outcome::NoEvidence => (
+                3,
+                "no capture",
+                "the newer session has none it is about".into(),
+            ),
+            Outcome::Unknown { reason } => (4, "unknown", reason),
+        };
+        counts[n] += 1;
+        let id = short(replayed.id.as_str());
+        let sentence = cut(&replayed.claim.sentence(), SENTENCE);
+        let how = cut(&how, SHOWN_ENDPOINT + SENTENCE);
+        rows.push((
+            format!("claim {id}"),
+            format!("{label:<10} {id}  {sentence}  {how}"),
+        ));
+    }
+    let [holds, refuted, moved, none, unknown] = counts;
+    let mut line = match counts.iter().sum::<usize>() {
+        0 => "claims: no held claim about HTTP exchanges to replay".to_owned(),
+        all => format!(
+            "claims: {all} held claims about HTTP exchanges replayed on the newer session's: {holds} still holding, {refuted} refuted, {moved} moved, {none} without a capture there"
+        ),
+    };
+    if unknown > 0 {
+        let _ = write!(line, ", {unknown} not checked");
+    }
+    if other > 0 {
+        let _ = write!(
+            line,
+            "; not rerun: {other} held claims about other evidence (snapshots, code, technologies, socket messages)"
+        );
+    }
+    line.push('\n');
+    Ok(line)
 }
 
 /// The rows of the endpoints the two sessions show differently, and the line that counts them.
@@ -3731,10 +3811,18 @@ mod tests {
                 &Session::from_capture(text.as_bytes())?.record,
             ));
         }
+        // A claim about a socket's messages holds, and is left out of the rerun.
+        let presence: Claim = rmcp::serde_json::from_value(rmcp::serde_json::json!({
+            "kind": "message_schema", "endpoint": "WS chat.example/presence", "direction": "sent",
+            "schema": {"required": ["type"]},
+        }))?;
+        let filed = propose_on_all(&store, presence).map_err(|r| r.to_string())?;
+        assert!(filed.contains("\nheld "), "{filed}");
         let subject = format!("{} {}", ids[0], ids[1]);
         let reply =
             ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
         for line in [
+            "\nclaims: no held claim about HTTP exchanges to replay; not rerun: 1 held claims about other evidence (snapshots, code, technologies, socket messages)\n",
             "\nsockets: 1 only in the older, 1 only in the newer, 1 in both\n",
             "\nsocket     only in the older  wss://chat.example/presence\n",
             "\nsocket     only in the newer  wss://chat.example/typing\n",
@@ -3798,6 +3886,100 @@ mod tests {
         ]
         .map(rejected);
         insta::assert_snapshot!("changes_refused", refused.join("\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn held_claims_are_replayed_on_the_newer_session_alone_and_nothing_is_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let import = |name: &str, text: &str| -> Result<EvidenceId, Box<dyn std::error::Error>> {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            Ok(EvidenceId::of(
+                &Session::from_capture(text.as_bytes())?.record,
+            ))
+        };
+        // The claims are filed while the ledger holds the first build only.
+        let older = import(
+            "cart.session",
+            include_str!("../tests/fixtures/cart.session"),
+        )?;
+        let claim = |kind| Claim {
+            kind,
+            premises: BTreeSet::new(),
+        };
+        let statuses = |endpoint: &str, statuses: &[u16]| {
+            claim(ClaimKind::StatusSet(ledger_core::StatusSet {
+                endpoint: endpoint.into(),
+                statuses: statuses.iter().copied().collect(),
+            }))
+        };
+        let filed = [
+            statuses("GET shop.example/", &[200]),
+            claim(ClaimKind::ResponseHeader(ledger_core::ResponseHeader {
+                endpoint: "GET shop.example/logo.png".into(),
+                status: 200,
+                header: "content-type".into(),
+                value: rmcp::serde_json::json!({"const": "image/png"}),
+            })),
+            claim(ClaimKind::ResponseSchema(ledger_core::ResponseSchema {
+                endpoint: "GET api.shop.example/v1/cart/me".into(),
+                status: 200,
+                schema: rmcp::serde_json::json!({"required": ["items", "total"]}),
+            })),
+            statuses("POST api.shop.example/v1/events", &[204]),
+        ];
+        for claim in filed {
+            let reply = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+            assert!(reply.contains("\nheld "), "{reply}");
+        }
+        // A claim about something other than captures is held too, and is not rerun.
+        let snapshot = dir.path().join("player.bin");
+        std::fs::write(&snapshot, [0u8; 32])?;
+        let ev = add_evidence(
+            &store,
+            EvidenceKind::MemorySnapshot,
+            snapshot.to_str().ok_or("path")?,
+        )
+        .map_err(|r| r.to_string())?;
+        let ev = ev.rsplit(' ').next().unwrap_or_default().to_owned();
+        propose(&store, layout("Player", 32, &[])?, &[ev]).map_err(|r| r.to_string())?;
+        let newer = import(
+            "cart.v2.session",
+            include_str!("../tests/fixtures/cart.v2.session"),
+        )?;
+        let held = |store: &Store| -> Vec<Status> {
+            let ledger = &store.snapshot().ledger;
+            ledger.statuses().map(|(_, status)| status).collect()
+        };
+        let (seq, before) = (store.snapshot().seq, held(&store));
+        assert_eq!(before, [Status::Held; 5]);
+        let subject = format!("{older} {newer}");
+        let reply =
+            ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
+        // A rerun reports; the log and every status are as they were.
+        assert_eq!((store.snapshot().seq, held(&store)), (seq, before));
+        let logo = (store
+            .snapshot()
+            .ledger
+            .evidence_of(EvidenceKind::HttpExchange))
+        .find(|id| {
+            stored_exchange(&store, &store.snapshot().ledger, id.as_str()).is_ok_and(|e| {
+                e.request.url.ends_with("logo.png")
+                    && e.response
+                        .is_some_and(|r| r.headers.iter().any(|h| h.value == "image/webp"))
+            })
+        })
+        .cloned()
+        .ok_or("no logo of the newer build")?;
+        assert!(
+            reply.contains(&format!("  by {}: ", &logo.as_str()[..12])),
+            "{reply}"
+        );
+        insta::assert_snapshot!("rerun", reply);
         Ok(())
     }
 }

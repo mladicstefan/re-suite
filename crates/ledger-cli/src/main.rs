@@ -105,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     for row in rerun(&ledger, &build, Duration::from_secs(5)) {
         let (outcome, detail) = match row.outcome {
             Outcome::Holds { runs } => ("holds", format!("on {runs} captures")),
-            Outcome::Failed { detail } => ("failed", detail),
+            Outcome::Failed { detail, .. } => ("failed", detail),
             Outcome::Moved { to, runs } => ("moved", format!("{to}, on {runs} captures")),
             Outcome::NoEvidence => (
                 "no evidence",

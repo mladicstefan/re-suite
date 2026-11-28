@@ -9,6 +9,7 @@ endpoints: 2 only in the older, 2 only in the newer, 1 seen differently, 2 alike
 scripts: 0 unchanged, 0 moved, 1 changed, 0 removed, 1 added
 sockets: 0 only in the older, 0 only in the newer, 0 in both
 technologies: not compared until both sessions are fingerprinted: add_evidence kind=technology_facts tool=fingerprint inputs=["ce9bf234bc75"] and inputs=["dfbfdc80739b"]
+claims: no held claim about HTTP exchanges to replay
 only older  GET api.shop.example/v1/cart/me  1 capture  status 200  type application/json
 only older  POST api.shop.example/v1/events  1 capture  status 204
 only newer  GET api.shop.example/v2/cart/me  1 capture  status 200  type application/json
@@ -17,7 +18,7 @@ differs    GET shop.example/logo.png  1 capture  status 200  type image/png; now
 changed    https://shop.example/static/js/main.js  script c37b170ad6ba now 7fe545c3a764  modules not compared until both have a tree: add_evidence kind=source_tree tool=wakaru inputs=["c37b170ad6ba"] and add_evidence kind=source_tree tool=wakaru inputs=["7fe545c3a764"]
 added      https://shop.example/static/js/chat.js  script e62a0f243366  no tree yet: add_evidence kind=source_tree tool=wakaru inputs=["e62a0f243366"]
 end
-next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common
+next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common. The rerun recorded nothing: a claim it refutes still holds on the captures it was checked on
 
 after both were fingerprinted and both bundles recovered
 seq 27
@@ -26,6 +27,7 @@ endpoints: 2 only in the older, 2 only in the newer, 1 seen differently, 2 alike
 scripts: 0 unchanged, 0 moved, 1 changed, 0 removed, 1 added
 sockets: 0 only in the older, 0 only in the newer, 0 in both
 technologies: 1 at another version
+claims: no held claim about HTTP exchanges to replay
 only older  GET api.shop.example/v1/cart/me  1 capture  status 200  type application/json
 only older  POST api.shop.example/v1/events  1 capture  status 204
 only newer  GET api.shop.example/v2/cart/me  1 capture  status 200  type application/json
@@ -36,4 +38,4 @@ module     changed module-318.js  in script 7fe545c3a764
 added      https://shop.example/static/js/chat.js  script e62a0f243366  no tree yet: add_evidence kind=source_tree tool=wakaru inputs=["e62a0f243366"]
 technology Next.js on shop.example  14.2.3 now 14.2.5
 end
-next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common
+next: recover a changed or added script with add_evidence kind=source_tree tool=wakaru, then read its changed modules in the two trees' files; a script renamed and changed shows as removed and added until both have a tree with a module in common. The rerun recorded nothing: a claim it refutes still holds on the captures it was checked on
