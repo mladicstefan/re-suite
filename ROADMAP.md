@@ -737,7 +737,13 @@ The playbooks:
       apply to what the ledger holds; they are files in this repository
       (`ask about=playbooks`, a table in `ledger-mcp` with one row per file)
 - [ ] **Trial.** One approved capture of a real site taken through every
-      playbook, with the three numbers of section 11
+      playbook, with the three numbers of section 11. Done for playbooks 2
+      to 6, 8c and 9 by a local model with nothing but the server
+      (`docs/trials/local-model.md`): 40 claims held, 30 of 30 checked wrong
+      variants refuted, the export validates, and a second capture of the
+      unchanged site reports all 23 HTTP claims still holding. Open:
+      playbooks 7, 8a and 8b, which need a site that signs in, speaks
+      GraphQL and opens a socket
 
 Later, behind approval of each request: active tests (replaying a request
 with changes), fetching what the browser did not, captures on a schedule.
@@ -859,6 +865,7 @@ honestly.
 | 5, the staging site (`docs/trials/staging-site.md`) | 8 of 8 | 1.36, about 120 tokens of tool traffic | none staged |
 | 6, a binary (`docs/trials/crash-handler.md`) | 3 of 3 | 1.63, about 270 tokens of tool traffic | none staged |
 | 8, format claims (`docs/trials/format-claims.md`) | 10 of 10; the ledger's count of contradicting files equals a count by hand | 2.0, about 1,500 characters of description | none staged |
+| 9, a local model on a real site (`docs/trials/local-model.md`) | 30 of 30 that were checked; 7 more never got a verdict and none held | 1.10, about 840 tokens of ledger traffic | 0 of 23 on a second capture of the unchanged site |
 | 7, with and without the ledger (`docs/trials/ledger-loop.md`) | 0: none of 302 proposals was wrong on the evidence the ledger held | 1.0, about 310 tokens of tool traffic | 60 of 298: held on 40 files, refuted by 6,554 held out |
 
 ## 12. Not goals
