@@ -174,6 +174,10 @@ fn flags(profile: &Path, approved: &BTreeSet<String>, headed: bool) -> Vec<OsStr
         "--disable-breakpad",
         "--metrics-recording-only",
         "--no-pings",
+        // The profile is new and empty, so nothing is kept in the person's keyring. Asked
+        // for one that is locked, Chromium waits on it and loads no page at all.
+        "--password-store=basic",
+        "--use-mock-keychain",
     ];
     let headless = (!headed).then_some("--headless=new");
     let flags = [dir, format!("--host-resolver-rules={rules}").into()].into_iter();

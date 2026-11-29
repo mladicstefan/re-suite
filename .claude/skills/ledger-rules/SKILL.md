@@ -210,7 +210,8 @@ Every new `ClaimKind` variant needs all four, in the same change:
   terminal who names the hosts with `--host`. Nothing is asked: naming them is the
   approval, and the tool says what is about to happen before it starts. Like
   `memory`, it starts nothing when nobody is at a terminal. Chromium is found by
-  `LEDGER_TOOL_CHROMIUM`, gets a new profile and the cache off, and keeps the
+  `LEDGER_TOOL_CHROMIUM`, gets a new profile and the cache off, is told to keep
+  nothing in the person's keyring (a locked one stops every page load), and keeps the
   person's environment (a window needs their display). A request to any other host is refused before it is sent, by the
   protocol's fetch interception on every page, and no host and port but the approved
   ones resolves (`--host-resolver-rules`, one `MAP` per approved port; `EXCLUDE` would
