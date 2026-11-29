@@ -517,6 +517,23 @@ pub fn on_interrupt(flag: &Arc<AtomicBool>) -> io::Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(flag)).map(drop)
 }
 
+/// Whether a window opened by this process would show somewhere. `var` looks up an
+/// environment variable. Here a window needs a Wayland or an X display to be named,
+/// which a shell reached over SSH does not have.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub fn has_display(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| var(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Whether a window opened by this process would show somewhere. On this system
+/// one always does.
+#[cfg(not(all(unix, not(target_vendor = "apple"))))]
+pub fn has_display(_var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    true
+}
+
 #[cfg(target_vendor = "apple")]
 pub const SQLITE_DURABLE: &str = "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;";
 #[cfg(not(target_vendor = "apple"))]
@@ -533,6 +550,16 @@ mod tests {
         signal_hook::low_level::raise(signal_hook::consts::SIGINT)?;
         assert!(flag.load(Ordering::SeqCst));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_needs_a_display_that_is_named() {
+        let named = |set: &'static str| move |name: &str| (name == set).then(|| "x".into());
+        assert!(has_display(named("WAYLAND_DISPLAY")));
+        assert!(has_display(named("DISPLAY")));
+        assert!(!has_display(named("SSH_CONNECTION")));
+        assert!(!has_display(|_| Some(std::ffi::OsString::new())));
     }
 
     #[cfg(target_os = "linux")]

@@ -25,7 +25,8 @@ nix develop -c cargo run --release -p ledger-cli --bin ledger-capture -- \
   its port. A request to any other host is refused before it is sent.
 - `--headed` opens a window, so they can log in and use the site themselves. The
   capture ends when they close the browser. Without it, each address loads until the
-  page settles.
+  page settles. A window needs a desktop: in a shell without a display, such as one
+  reached over SSH, the tool refuses `--headed` before it asks anything.
 - Every address must be on an approved host. `<file>` must not exist yet.
 
 Say which hosts you need and why. Ask for as few as the task needs.

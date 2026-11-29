@@ -93,6 +93,13 @@ pub fn capture(
         "{} exists already; a capture is never overwritten",
         args.out.display()
     );
+    // Without a display Chromium still starts, with no window anyone could close.
+    ensure!(
+        !args.headed || ledger_os::has_display(|name| std::env::var_os(name)),
+        "`--headed` opens a window and this shell has no display, as one reached over SSH \
+         has none: run it at the machine's own desktop, or leave `--headed` out to load \
+         each address without a window; nothing was sent"
+    );
     let program = (chromium.map(PathBuf::from).filter(|path| path.is_absolute()))
         .with_context(|| format!("`{CHROMIUM}` does not hold Chromium's absolute path; run this inside the flake's shell (`nix develop`)"))?;
     let first = &args.hosts[0];
