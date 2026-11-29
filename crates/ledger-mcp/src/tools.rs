@@ -3962,24 +3962,66 @@ mod tests {
             ask(&store, About::Changes, None, Some(&subject), None).map_err(|r| r.to_string())?;
         // A rerun reports; the log and every status are as they were.
         assert_eq!((store.snapshot().seq, held(&store)), (seq, before));
-        let logo = (store
-            .snapshot()
-            .ledger
-            .evidence_of(EvidenceKind::HttpExchange))
-        .find(|id| {
-            stored_exchange(&store, &store.snapshot().ledger, id.as_str()).is_ok_and(|e| {
-                e.request.url.ends_with("logo.png")
-                    && e.response
-                        .is_some_and(|r| r.headers.iter().any(|h| h.value == "image/webp"))
-            })
-        })
-        .cloned()
-        .ok_or("no logo of the newer build")?;
+        // The capture that refutes the logo's header is the newer build's logo.
+        let captured = Session::from_capture(include_bytes!("../tests/fixtures/cart.v2.session"))?;
+        let logo = (captured.exchanges.iter())
+            .find(|bytes| bytes.windows(8).any(|w| w == b"logo.png"))
+            .map(|bytes| EvidenceId::of(bytes))
+            .ok_or("no logo")?;
         assert!(
             reply.contains(&format!("  by {}: ", &logo.as_str()[..12])),
             "{reply}"
         );
         insta::assert_snapshot!("rerun", reply);
+        Ok(())
+    }
+
+    #[test]
+    fn the_compare_playbook_applies_once_two_sessions_of_one_site_are_held() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let applies = || -> Result<bool, Box<dyn std::error::Error>> {
+            let listed =
+                ask(&store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(listed.contains("\ncompare-two-versions  9. Compare two versions: "))
+        };
+        let import = |name: &str, text: &str| -> TestResult {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+                .map_err(|r| r.to_string())?;
+            Ok(())
+        };
+        assert!(!applies()?, "nothing is captured yet");
+        import(
+            "cart.session",
+            include_str!("../tests/fixtures/cart.session"),
+        )?;
+        assert!(!applies()?, "one session is no comparison");
+        // Another site's session shares no host the person approved.
+        import(
+            "other.session",
+            &SESSION.replace("shop.example", "news.example"),
+        )?;
+        assert!(!applies()?, "two sites are no two versions");
+        // The person typed the hosts in capitals this time; a host is named in any case.
+        let next = include_str!("../tests/fixtures/cart.v2.session").replacen(
+            r#""approved": ["api.shop.example", "shop.example"]"#,
+            r#""approved": ["API.SHOP.EXAMPLE", "SHOP.EXAMPLE"]"#,
+            1,
+        );
+        assert_ne!(next, include_str!("../tests/fixtures/cart.v2.session"));
+        import("cart.v2.session", &next)?;
+        assert!(applies()?, "two builds of one site");
+        let text = ask(
+            &store,
+            About::Playbooks,
+            None,
+            Some("compare-two-versions"),
+            None,
+        )
+        .map_err(|r| r.to_string())?;
+        assert!(text.contains("ask about=changes") && text.contains("## When to stop"));
         Ok(())
     }
 }

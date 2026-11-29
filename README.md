@@ -73,7 +73,7 @@ Only the first playbook touches the target, and only a person can start it.
 
 Each playbook is a file in `playbooks/web/`. An agent asks the server which ones apply
 to what its ledger holds (`ask about=playbooks`) and gets the text of one by its id.
-The first five are written so far, and the WebSocket part of the eighth (`8b`).
+Playbooks 1 to 5, the WebSocket part of the eighth (`8b`) and the ninth are written so far.
 
 Three rules hold in every playbook. Static analysis comes first, and a new capture
 is asked for only when saved evidence cannot answer. Recovered code and names are
@@ -90,7 +90,8 @@ modules as files), playbook 4 (ast-grep's fixed rule set on a source tree,
 shows), playbook 5 (endpoints scoped by media type and body field, `ask
 about=uncovered`, and `ledger-cli --openapi`), the WebSocket part of playbook 8
 (each socket a page opened, with its messages, as `socket` evidence; `message_schema`;
-a socket summed up by `ask`), and the server's list of the playbooks that apply. What each tool did on
+a socket summed up by `ask`), playbook 9 (`ask about=changes` between two sessions,
+with the held claims rerun on the newer), and the server's list of the playbooks that apply. What each tool did on
 a real minified bundle is in `docs/trials/web-tools.md`.
 
 ## Claim kinds

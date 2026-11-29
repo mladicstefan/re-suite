@@ -193,6 +193,7 @@ once, on a ledger of 100,000 claims.
 | One page of a claim list (200 rows) at 100,000 claims, last page | 4.7 ms |
 | Status by plain recursion over 35 chained diamond dependencies | 24 million calls, 1.6 s, and about 11 times more for every 5 further levels; the core settles the same claim in 11 microseconds |
 | `ask about=uncovered` once the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims (28 November) | 19 ms: grouping 6 ms, coverage 13 ms |
+| `ask about=changes` once the captures are read: two sessions of 10,000 exchanges, 200 held claims rerun on the newer, 189 of them with no capture there (29 November) | comparison 16 ms; rerun 1.3 s, most of it the moved-endpoint search over every capture for each claim without one |
 
 What the baseline shows:
 
@@ -566,8 +567,36 @@ The playbooks:
       `all_captures` reads every one; no rerun on a new session's sockets (playbook 9);
       the OpenAPI export leaves message claims out without counting them; a socket's
       page is the tab's top document, not the frame that opened it
-- [ ] **9. Compare two versions.** Rerun on a new session, plus which
-      modules changed
+- [x] **9. Compare two versions.** Rerun on a new session, plus which
+      modules changed.
+      Built: `ask about=changes` with two session ids, the older first, from
+      `ledger_core::changes`, a pure comparison. Endpoints, grouped as
+      `ask about=uncovered` groups them, that only one session shows or both
+      show with other statuses or media types. Scripts by address without the
+      query string: unchanged, moved (the same text at a new address), changed,
+      removed, added; a script renamed and changed is paired once both trees
+      share a module. The modules of a changed script, matched by text first and
+      by path after, with both trees' directories; a tree of one module is the
+      whole script. Sockets only one session opened, by address without the
+      query. Technology versions, once both sessions are fingerprinted. The
+      held claims about HTTP exchanges rerun on the newer session's exchanges
+      alone, through `ledger_checkers::rerun`, which records nothing: holds,
+      refuted by a named capture, moved, or no capture there. The playbook
+      applies when two sessions share an approved host. On the fixture pair
+      Wakaru kept every module path and the comparison names the one module the
+      release edited; on webcrack's own 150 KB esbuild bundle with one string
+      edited, 3 of 4 modules kept text and path; two real UMD builds are one
+      module each, so only "the script changed". Through the server, on two
+      sessions of 10,000 exchanges and 200 held claims, the question takes
+      464 ms against 61 ms for `ask about=all`.
+      Open: a claim about one build only needs contexts (Phase 3), so a refuted
+      claim is retracted or widened to hold on both builds. No pair of real
+      builds from a bundler was compared: the flake has none, and a rebuild can
+      rename minified names in every module. The rerun covers claims about
+      HTTP exchanges, not `uses_technology`, `names_endpoint` or
+      `message_schema`: a held claim about socket messages is counted and left
+      alone, and sockets are compared by address, not by their messages. Which
+      session is older is the agent's to say
 - [x] **Playbooks reach any agent.** The server lists the playbooks that
       apply to what the ledger holds; they are files in this repository
       (`ask about=playbooks`, a table in `ledger-mcp` with one row per file)
@@ -712,7 +741,7 @@ honestly.
 | A verdict lists every piece of evidence its check read: 430 KB for one check on 6,554 files, and the log is replayed at every start. Should a set of evidence be recorded once and cited by its hash? | Before a ledger holds thousands of captures of one kind |
 | **Answered for web claims:** `all_captures` takes every capture the claim's endpoint and its scope are about, decided by `is_about`, the function the check uses; a capture outside the scope cannot get in. A snapshot claim must still list its evidence ids. What selects "every snapshot of this type"? | Phase 2, formats |
 | A `format` claim places fields at offsets a count decides (`docs/trials/format-claims.md`), in a subset of Kaitai Struct: no enums, parameters, `process`, bit fields. Which of these do agents reach for, and does an agent with format claims get past the first table where six without them did not? | A second run of trial 7 with format claims |
-| A rerun ties a web claim to its endpoint and a snapshot claim to its type name, and suggests a move from a bounded search (`docs/trials/version-rerun.md`). That was tried on a simulated pair of builds only. Which anchor survives real version changes with the fewest false matches? | The first real pair of target versions |
+| A rerun ties a web claim to its endpoint and a snapshot claim to its type name, and suggests a move from a bounded search (`docs/trials/version-rerun.md`). That was tried on a simulated pair of builds only. On the benchmark's synthetic pair, the two-segment search moved all 100 claims on `GET api.example/v2/thing{n}/{id}`, which no capture shows, to the unrelated `GET api.example/v2/items/{id}`. Which anchor survives real version changes with the fewest false matches? | The first real pair of target versions |
 | RzIL and P-code agree on the effects of every AArch64 instruction both lift, and differ on 0.06% to 0.49% of x86-64 ones once the auxiliary carry flag is set aside (`docs/trials/rzil-coverage.md`). That compares which registers and memory are written, not the values. How often do the values differ? | Phase 5, concrete execution |
 | What evidence is enough for "held on N runs", and how should it be worded so it is not read as "proved"? | Proof gate, design brief |
 | **Answered for content types:** an endpoint takes a scope after a space, so `GET /{page} type=text/html` means pages and not files, and `POST /graphql body.operationName=GetCart` is one GraphQL operation (playbook 5). Still open: no claim kind speaks about a page load as a whole (which hosts it contacts) or reads HTML. Should those become claims? | Phase 2, formats |

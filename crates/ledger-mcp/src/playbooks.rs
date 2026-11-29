@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 6] = [
+static PLAYBOOKS: [Playbook; 7] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -65,6 +65,13 @@ static PLAYBOOKS: [Playbook; 6] = [
         applies: holds_a_socket,
         why: "the ledger holds a WebSocket a page opened, with its messages",
         text: include_str!("../../../playbooks/web/8b-websocket.md"),
+    },
+    Playbook {
+        id: "compare-two-versions",
+        title: "9. Compare two versions",
+        applies: holds_two_sessions_of_one_site,
+        why: "the ledger holds two sessions of one site: their approved hosts have one in common",
+        text: include_str!("../../../playbooks/web/9-compare-two-versions.md"),
     },
 ];
 
@@ -122,6 +129,24 @@ fn holds_an_unrecovered_script(store: &Store, ledger: &Ledger) -> bool {
             let mut scripts = record.scripts().iter();
             scripts.any(|script| !recovered.contains_key(&script.source))
         })
+    })
+}
+
+/// Whether two sessions are of one site: the person approved a host for both. A
+/// session whose record does not read is of no site.
+fn holds_two_sessions_of_one_site(store: &Store, ledger: &Ledger) -> bool {
+    let sites: Vec<BTreeSet<String>> = (ledger.evidence_of(EvidenceKind::Session))
+        .filter_map(|id| session(store, id).ok())
+        .map(|record| {
+            let approved = record.header().approved.iter();
+            approved.map(|host| host.to_ascii_lowercase()).collect()
+        })
+        .collect();
+    let mut each = sites.iter().enumerate();
+    each.any(|(at, hosts)| {
+        sites[at + 1..]
+            .iter()
+            .any(|other| !hosts.is_disjoint(other))
     })
 }
 
