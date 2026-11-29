@@ -467,6 +467,8 @@ impl Recorder {
             tool,
             approved: self.approved,
             blocked: self.blocked,
+            // A proxy sees the traffic, not the code that sent it.
+            no_stacks: true,
         };
         let exchanges = exchanges.into_iter().map(|(at, mut sent)| {
             let since = Duration::try_from_secs_f64(at - first).unwrap_or_default();
@@ -928,7 +930,8 @@ mod tests {
         let asked = (site.asked.lock()).map_or_else(|_| Vec::new(), |asked| asked.clone());
         let line = ("POST /api/items HTTP/1.1".into(), r#"{"q": 1}"#.into());
         assert!(asked.contains(&line), "{asked:?}");
-        assert!(session.exchanges().iter().all(|sent| sent.stack.is_empty()));
+        // The session says it records no stacks, so no request reads as the page's own.
+        assert!(session.header().no_stacks);
 
         let parsed: Vec<&Script> = session.scripts().iter().collect();
         assert_eq!(parsed.len(), 1);

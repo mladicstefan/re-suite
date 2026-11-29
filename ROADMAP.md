@@ -477,9 +477,11 @@ The playbooks:
       with curl, an approved site behind a second mitmproxy for TLS, and a
       host nobody approved that saw no connection. A JavaScript response is
       kept as a script, bodies over 8 MiB and decoded bodies over it are not
-      kept, and Ctrl-C ends it. Open: a real capture, browser or proxy; the
-      proxy records no stacks and no WebSocket messages, and sees nothing
-      behind certificate pinning
+      kept, and Ctrl-C ends it. Its session says it records no call stacks
+      (`no_stacks`, absent in a browser's, whose ids stay), so a trace says so
+      and a `sent_from` check counts its requests neither way. Open: a real
+      capture, browser or proxy; the proxy records no stacks and no WebSocket
+      messages, and sees nothing behind certificate pinning
 - [ ] **2. Fingerprint the stack.** Offline, on a session: frameworks,
       servers, CDNs and bot walls from headers, cookies, HTML and script
       addresses, and libraries with versions from script contents. A

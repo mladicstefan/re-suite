@@ -1440,6 +1440,8 @@ fn captures_of(
 /// The requests that one call stack sent, of those traced.
 struct Traced<'s> {
     stack: &'s [Frame],
+    /// Whether its session's tool records stacks; without, an empty one says nothing.
+    recorded: bool,
     /// The session, by its place in the list, and the request in it that came first.
     session: usize,
     request: usize,
@@ -1485,14 +1487,16 @@ fn stacks<'s>(
     sessions: &'s [(&EvidenceId, Session)],
     wanted: &BTreeSet<String>,
 ) -> (Vec<Traced<'s>>, BTreeSet<&'s str>) {
-    let mut groups: BTreeMap<&[Frame], Traced<'s>> = BTreeMap::new();
+    let mut groups: BTreeMap<(bool, &[Frame]), Traced<'s>> = BTreeMap::new();
     let mut named = BTreeSet::new();
     for (at, (_, record)) in sessions.iter().enumerate() {
+        let recorded = !record.header().no_stacks;
         let sent = record.exchanges().iter().enumerate();
         for (n, sent) in sent.filter(|(_, sent)| wanted.contains(sent.exchange.as_str())) {
             named.insert(sent.exchange.as_str());
-            let group = groups.entry(&sent.stack).or_insert(Traced {
+            let group = groups.entry((recorded, &sent.stack)).or_insert(Traced {
                 stack: &sent.stack,
+                recorded,
                 session: at,
                 request: n,
                 requests: 0,
@@ -1701,7 +1705,13 @@ fn trace(
             traced.request + 1,
             short(id.as_str())
         );
-        if traced.stack.is_empty() {
+        if !traced.recorded {
+            let tool = &record.header().tool.id;
+            let _ = writeln!(
+                out,
+                "  no call recorded: the session's tool, {tool}, records no call stacks; only a browser capture (`ledger-capture web`) shows what sent it"
+            );
+        } else if traced.stack.is_empty() {
             out.push_str("  no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect\n");
         }
         for frame in traced.stack.iter().take(CALLS) {
@@ -3453,6 +3463,32 @@ mod tests {
             uncovered.contains("\ncovered    GET shop.example/api/cart/{id}  2 captures"),
             "{uncovered}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_trace_says_when_a_session_records_no_call_stacks() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        // The browser's request for the page itself, then the same page through a proxy.
+        let store = with_session(dir.path(), &[sent(0, "https://shop.example/", &[])])?;
+        let proxied = [
+            rmcp::serde_json::json!({"session": {"tool": {"id": "mitmproxy", "version": "12.3.1"}, "approved": ["shop.example"], "no_stacks": true}}),
+            sent(5, "https://shop.example/?from=app", &[]),
+        ];
+        let file = dir.path().join("proxy.session");
+        let text: Vec<String> = proxied.iter().map(ToString::to_string).collect();
+        std::fs::write(&file, text.join("\n"))?;
+        add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+            .map_err(|r| r.to_string())?;
+        let reply = ask(&store, About::Trace, None, Some("GET shop.example/"), None)
+            .map_err(|r| r.to_string())?;
+        for line in [
+            "2 requests with 2 stacks",
+            "no call recorded: the session's tool, mitmproxy, records no call stacks; only a browser capture (`ledger-capture web`) shows what sent it",
+            "no call: the browser sent it for the page itself",
+        ] {
+            assert!(reply.contains(line), "{reply}");
+        }
         Ok(())
     }
 

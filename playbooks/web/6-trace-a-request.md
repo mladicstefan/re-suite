@@ -60,6 +60,9 @@ end
   session holds.
 - `no call: the browser sent it for the page itself`: the page, a tag in it or a
   redirect sent it, not code. There is nothing to trace.
+- `no call recorded: the session's tool ... records no call stacks`: the request was
+  captured through the proxy, which sees traffic and not code. Ask the person for a
+  browser capture of it, if the client is a page.
 - `named by no session`: those captures came without a session, from a HAR file or on
   their own, so nothing recorded what sent them. Add the session they were captured in.
 - A file that is gone: the same `add_evidence` call for the tree lays it out again.
@@ -100,7 +103,9 @@ refuted by 04c02d052efb: no call on its stack is where the claim says; innermost
 
 The reply names the capture that disagrees and its innermost calls, with the module
 each is in. A request that the page itself sent refutes every `sent_from` claim on its
-endpoint, since no code sent it. Do not drop what the capture shows to make a claim
+endpoint, since no code sent it. A request of a session that records no stacks, a
+proxy capture, is no evidence either way; a claim with only such requests is not
+checked, and says so. Do not drop what the capture shows to make a claim
 pass. Narrow the claim instead:
 
 - Name the module or the script the calls are in.

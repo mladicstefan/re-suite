@@ -768,6 +768,7 @@ impl Recorder {
             tool,
             approved: self.approved,
             blocked: self.blocked,
+            no_stacks: false,
         };
         let exchanges = hops.into_iter().map(|(at, mut sent)| {
             sent.at = millis(at - first);

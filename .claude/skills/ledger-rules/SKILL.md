@@ -210,7 +210,10 @@ Every new `ClaimKind` variant needs all four, in the same change:
   a module on the script and its tree. `all_captures` gathers them in one place
   (`ledger-mcp`'s `sent_from_evidence`). Missing evidence for a module is refused
   (`script_missing`, `tree_missing`), never a refutation; a call that cannot be
-  placed makes the verdict inconclusive. A HAR file records no stacks, so a rerun on
+  placed makes the verdict inconclusive. An empty stack is the page's own request only
+  in a session that records stacks: a session whose header says `no_stacks` (the
+  proxy's) is no evidence for or against, and a claim with nothing else is not
+  checked. Decide it by that field, never by the tool's name. A HAR file records no stacks, so a rerun on
   one finds no evidence for it, `ask about=changes` counts it as not rerun, and
   OpenAPI states nothing about it.
 

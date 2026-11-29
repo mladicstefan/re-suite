@@ -37,8 +37,9 @@ tool. mitmproxy runs on the person's computer and the client sends through it.
 
 It records less than the browser:
 
-- No stack. A proxy sees the traffic, not the code that sent it, so playbook 6
-  cannot trace its requests to code.
+- No stack. A proxy sees the traffic, not the code that sent it. The session says
+  so, so playbook 6 neither traces its requests nor counts them for or against a
+  `sent_from` claim.
 - Scripts only as they were fetched. A JavaScript response is kept as a script;
   code built into the app, or written inside a page, is not.
 - Nothing behind certificate pinning. An app that pins its certificate refuses the
@@ -86,7 +87,7 @@ hosts, and names the session's evidence. Each exchange is now `http_exchange` ev
 each script's source is `artifact` evidence and each WebSocket is `socket` evidence,
 named in the session by id. A socket to a host that was not approved was never opened;
 its host is listed as blocked. A session by mitmproxy names each request's own
-address as its page, and no stacks.
+address as its page, and says it records no stacks.
 
 ## What to do next
 

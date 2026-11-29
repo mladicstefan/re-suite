@@ -1494,9 +1494,13 @@ fn sent_reading(claim: &SentFrom, request: &Request<'_>, placed: &Placed<'_>) ->
     ))
 }
 
+/// Why a `sent_from` claim is not checked when every request given is of a session that
+/// records no call stacks.
+const NO_STACKS: &str = "the sessions of these captures record no call stacks, as a capture through a proxy does; only a browser capture shows what sent a request";
+
 impl<'e> Checker<'e> for SentFromChecker<'e> {
     const ID: &'static str = "sent_from";
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     type Claim = SentFrom;
     type Evidence = Request<'e>;
 
@@ -1506,6 +1510,25 @@ impl<'e> Checker<'e> for SentFromChecker<'e> {
         evidence: &[Item<Request<'e>>],
         deadline: Instant,
     ) -> Result<Verdict, CheckError> {
+        // A request of a session that records no stacks is evidence neither way: it is
+        // not held on, and its empty stack is not the page's own request.
+        let recorded: Vec<Item<Request<'e>>> = (evidence.iter())
+            .filter(|item| !item.data.session.header().no_stacks)
+            .map(|item| Item {
+                id: item.id.clone(),
+                size: item.size,
+                data: Request {
+                    session: item.data.session,
+                    sent: item.data.sent,
+                },
+            })
+            .collect();
+        if recorded.is_empty() && !evidence.is_empty() {
+            return Ok(Verdict::Inconclusive {
+                reason: NO_STACKS.into(),
+            });
+        }
+        let evidence = &recorded[..];
         let placed = self.place(claim, evidence)?;
         let verdict = replay(evidence, deadline, |request| {
             match sent_reading(claim, request, &placed) {
@@ -3835,6 +3858,36 @@ mod tests {
         for (found, expected) in &found {
             assert_eq!(found, expected);
         }
+        Ok(())
+    }
+
+    /// A capture through a proxy of GET requests: its session records no call stacks.
+    fn proxied(urls: &[&str]) -> Result<ledger_core::session::Captured, String> {
+        let mut lines = vec![
+            serde_json::json!({"session": {"tool": {"id": "mitmproxy", "version": "12.3.1"}, "approved": ["shop.example"], "no_stacks": true}}),
+        ];
+        for (at, url) in (0_u64..).zip(urls) {
+            lines.push(serde_json::json!({"exchange": {"at": at, "page": url, "exchange": {"request": {"method": "GET", "url": url}, "response": {"status": 200}}}}));
+        }
+        let file: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        Session::from_capture(file.join("\n").as_bytes())
+    }
+
+    #[test]
+    fn a_session_that_records_no_stacks_says_nothing_about_a_sent_from_claim()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let shop = recorded(&[("https://shop.example/api/cart/1", CART_CALLS)])?;
+        let proxy = proxied(&["https://shop.example/api/cart/2"])?;
+        let named = names(&[&shop, &proxy])?;
+        let outcome = |raw: &[Raw<'_>]| sent_from_outcome((None, None, APP_JS), raw, &named);
+        let mut both = given(&shop, &[]);
+        both.extend(given(&proxy, &[]));
+        // Neither held on nor a counterexample: the browser's request alone decides.
+        assert_eq!(outcome(&both), "held on 1");
+        assert_eq!(
+            outcome(&given(&proxy, &[])),
+            "inconclusive: the sessions of these captures record no call stacks, as a capture through a proxy does; only a browser capture shows what sent a request"
+        );
         Ok(())
     }
 

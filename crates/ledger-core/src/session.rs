@@ -125,7 +125,9 @@ pub struct Sent<E = EvidenceId> {
     /// The page it was sent for. A worker's requests name the worker's script.
     pub page: Address,
     /// The calls that sent it, innermost first and outermost last. Empty when the
-    /// browser sent it for the page itself: the page, a tag in it, a redirect.
+    /// browser sent it for the page itself: the page, a tag in it, a redirect. Always
+    /// empty in a session whose tool records no stacks ([`Header::no_stacks`]), and
+    /// there it says nothing.
     #[serde(default)]
     pub stack: Vec<Frame>,
 }
@@ -345,6 +347,11 @@ pub struct Header {
     /// Hosts the pages asked for that were not approved. Nothing was sent to them.
     #[serde(default)]
     pub blocked: BTreeSet<String>,
+    /// The tool records no call stacks, as a proxy sees the traffic and not the code
+    /// that sent it: no request of the session says what sent it. Left out when false,
+    /// so a session from before reads as recording them and keeps its id.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_stacks: bool,
 }
 
 /// One line of a capture file.
@@ -401,6 +408,9 @@ impl TryFrom<Parts> for Session {
         }
         if !exchanges.is_sorted_by_key(|sent| sent.at) {
             return Err("the exchanges are not in the order they were sent".into());
+        }
+        if header.no_stacks && exchanges.iter().any(|sent| !sent.stack.is_empty()) {
+            return Err("a session whose tool records no call stacks holds one".into());
         }
         let pages = exchanges.iter().map(|sent| sent.page.clone()).collect();
         Ok(Self {
@@ -789,6 +799,34 @@ mod tests {
         assert!(session.sockets().is_empty());
         let again = serde_json::to_string(&session).map_err(|e| e.to_string())?;
         assert_eq!(again, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_says_whether_its_tool_records_call_stacks() -> Result<(), String> {
+        // Written before the field: it records stacks, and its bytes, so its id, stay.
+        let before = r#"{"tool":{"id":"chromium","version":"158.0"},"approved":["shop.example"],"blocked":[],"exchanges":[],"scripts":[]}"#;
+        let session = Session::read(before.as_bytes())?;
+        assert!(!session.header().no_stacks);
+        assert_eq!(
+            serde_json::to_string(&session).map_err(|e| e.to_string())?,
+            before
+        );
+        let first = r#"{"session": {"tool": {"id": "mitmproxy", "version": "12.3.1"}, "approved": ["shop.example"], "no_stacks": true}}"#;
+        let sent = |stack: &str| {
+            format!(
+                r#"{{"exchange": {{"at": 0, "page": "https://shop.example/", {stack}"exchange": {{"request": {{"method": "GET", "url": "https://shop.example/"}}}}}}}}"#
+            )
+        };
+        let proxied = Session::from_capture(format!("{first}\n{}\n", sent("")).as_bytes())?;
+        assert!(Session::read(&proxied.record)?.header().no_stacks);
+        let call =
+            r#""stack": [{"script": "https://shop.example/app.js", "line": 1, "column": 1}], "#;
+        let refused = Session::from_capture(format!("{first}\n{}\n", sent(call)).as_bytes());
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("a session whose tool records no call stacks holds one")
+        );
         Ok(())
     }
 
