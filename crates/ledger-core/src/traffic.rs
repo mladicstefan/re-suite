@@ -14,6 +14,14 @@ use crate::{
 /// are short; a longer value is no name.
 pub const MAX_OPERATION: usize = 128;
 
+/// How [`operation`] begins what it writes for a GraphQL operation: named in a JSON
+/// body, named in a GET's query string, or a persisted query known by its hash.
+const GRAPHQL: [&str; 3] = [
+    "body.operationName=",
+    "?operationName=",
+    "body.extensions.persistedQuery.sha256Hash=",
+];
+
 /// What the store's index holds of a captured exchange: enough to group it, and to
 /// say whether a claim is about it unless the claim's endpoint reads the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +76,8 @@ impl Indexed {
     #[must_use]
     pub fn names(&self, name: &str) -> bool {
         self.operation.as_deref().is_some_and(|written| {
-            let named = written.strip_prefix("body.operationName=");
-            named.or_else(|| written.strip_prefix("?operationName=")) == Some(name)
+            let named = written.strip_prefix(GRAPHQL[0]);
+            named.or_else(|| written.strip_prefix(GRAPHQL[1])) == Some(name)
         })
     }
 
@@ -114,22 +122,22 @@ impl Indexed {
 /// empty or longer than [`MAX_OPERATION`].
 #[must_use]
 pub fn operation(request: &HttpRequest) -> Option<String> {
-    let written = |field: &str, value: Option<&str>| {
+    let written = |form: &str, value: Option<&str>| {
         let value = value.filter(|v| !v.is_empty() && v.chars().count() <= MAX_OPERATION)?;
-        Some(format!("{field}={}", escaped(value)))
+        Some(format!("{form}{}", escaped(value)))
     };
     let Some(fields) = json_fields(request) else {
-        return written("?operationName", graphql(request).0.as_deref());
+        return written(GRAPHQL[1], graphql(request).0.as_deref());
     };
     let hash = (fields.get("extensions"))
         .and_then(|extensions| extensions.get("persistedQuery")?.get("sha256Hash"));
     [
-        ("body.operationName", fields.get("operationName")),
-        ("body.method", fields.get("method")),
-        ("body.extensions.persistedQuery.sha256Hash", hash),
+        (GRAPHQL[0], fields.get("operationName")),
+        ("body.method=", fields.get("method")),
+        (GRAPHQL[2], hash),
     ]
     .into_iter()
-    .find_map(|(field, value)| written(field, value.and_then(serde_json::Value::as_str)))
+    .find_map(|(form, value)| written(form, value.and_then(serde_json::Value::as_str)))
 }
 
 /// What a GraphQL request sends, as GraphQL over HTTP sends it: the operation it names
@@ -227,6 +235,8 @@ pub struct Group {
     pub captures: Vec<usize>,
     pub statuses: BTreeSet<Option<u16>>,
     pub media_types: BTreeSet<String>,
+    /// Whether the operation its captures name is a GraphQL operation.
+    pub graphql: bool,
 }
 
 /// The captures grouped by method, host, path [`template`] and [`operation`], in the
@@ -244,11 +254,14 @@ pub fn group(captured: &[Indexed]) -> Vec<Group> {
             None => String::new(),
         };
         let endpoint = format!("{}{operation}", endpoint(&seen.method, &seen.url));
+        let graphql = (seen.operation.as_deref())
+            .is_some_and(|written| GRAPHQL.iter().any(|form| written.starts_with(form)));
         let group = groups.entry(endpoint.clone()).or_insert_with(|| Group {
             endpoint,
             captures: Vec::new(),
             statuses: BTreeSet::new(),
             media_types: BTreeSet::new(),
+            graphql,
         });
         group.captures.push(at);
         group.statuses.insert(seen.status);
@@ -316,6 +329,8 @@ mod tests {
             json,
         );
         search.operation = Some("?operationName=Search".into());
+        let mut persisted = seen("POST", address, Some(200), json);
+        persisted.operation = Some("body.extensions.persistedQuery.sha256Hash=ab12".into());
         let captured = [
             seen(
                 "GET",
@@ -342,6 +357,7 @@ mod tests {
             seen("POST", address, Some(400), json),
             search,
             seen("GET", address, Some(200), Some("text/html")),
+            persisted,
         ];
         let groups = group(&captured);
         let shown: Vec<(&str, &[usize])> = (groups.iter())
@@ -357,6 +373,10 @@ mod tests {
                 ("GET api.shop.example/v1/users/{id}", &[0, 1]),
                 // What names no operation is the address alone.
                 ("POST api.shop.example/graphql", &[7]),
+                (
+                    "POST api.shop.example/graphql body.extensions.persistedQuery.sha256Hash=ab12",
+                    &[10]
+                ),
                 (
                     "POST api.shop.example/graphql body.operationName=AddItem",
                     &[5]
@@ -374,6 +394,11 @@ mod tests {
             BTreeSet::from(["application/json".to_owned()])
         );
         assert!(groups[0].media_types.is_empty());
+        let graphql: Vec<bool> = groups.iter().map(|g| g.graphql).collect();
+        assert_eq!(
+            graphql,
+            [false, false, true, false, false, false, true, true, true]
+        );
         // Every endpoint a group shows parses, so an agent can file a claim on it as shown.
         assert!(groups.iter().all(|g| Endpoint::parse(&g.endpoint).is_ok()));
     }

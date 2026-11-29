@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 9] = [
+static PLAYBOOKS: [Playbook; 10] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -87,6 +87,13 @@ static PLAYBOOKS: [Playbook; 9] = [
         why: "a session holds a request that sends a `Cookie` or `Authorization` header",
         text: include_str!("../../../playbooks/web/7-sessions-and-login.md"),
     },
+    Playbook {
+        id: "graphql",
+        title: "8a. GraphQL operations",
+        applies: holds_an_uncovered_operation,
+        why: "a captured request names a GraphQL operation that no claim covers",
+        text: include_str!("../../../playbooks/web/8a-graphql.md"),
+    },
 ];
 
 fn holds_a_socket(_: &Store, ledger: &Ledger) -> bool {
@@ -133,6 +140,13 @@ fn holds_unread(ledger: &Ledger, read: EvidenceKind, by: &str, made: EvidenceKin
 /// An index that does not read counts too: asking for the uncovered endpoints says why.
 fn holds_an_uncovered_endpoint(store: &Store, ledger: &Ledger) -> bool {
     coverage(store, ledger).map_or(true, |(_, _, covered)| covered.contains(&false))
+}
+
+/// An index that does not read counts too, as for [`holds_an_uncovered_endpoint`].
+fn holds_an_uncovered_operation(store: &Store, ledger: &Ledger) -> bool {
+    coverage(store, ledger).map_or(true, |(_, groups, covered)| {
+        (groups.iter().zip(covered)).any(|(group, covered)| group.graphql && !covered)
+    })
 }
 
 /// A session whose record does not read counts too: listing its scripts says why.

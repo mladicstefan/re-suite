@@ -192,7 +192,7 @@ once, on a ledger of 100,000 claims.
 | Status of 1,000,000 claims, one pass in dependency order | 16.1 ms |
 | One page of a claim list (200 rows) at 100,000 claims, last page | 4.7 ms |
 | Status by plain recursion over 35 chained diamond dependencies | 24 million calls, 1.6 s, and about 11 times more for every 5 further levels; the core settles the same claim in 11 microseconds |
-| `ask about=uncovered` once the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims (28 November) | 19 ms: grouping 6 ms, coverage 13 ms |
+| `ask about=uncovered` once the index is read: 10,000 exchanges in 3,510 groups (one per GraphQL operation), 200 standing claims, 9 of them `graphql_operation` (29 November) | 19 ms: grouping 6.5 ms, coverage 12.4 ms; one group per address took 19.4 ms in the same hour |
 | `ask about=changes` once the captures are read: two sessions of 10,000 exchanges, 200 held claims rerun on the newer, 189 of them with no capture there (29 November) | comparison 16 ms; rerun 1.3 s, most of it the moved-endpoint search over every capture for each claim without one |
 | `ask about=trace` through the server: 10,000 requests to one endpoint in 20 stacks, a 640 KB script and its 97 modules (29 November) | 35 ms, the fastest of 40 runs (medians of two sets of 20: 35 and 45 ms); 32 ms with a 12 KB script, 6.2 ms with 1,000 requests; one capture, which reads the session and no index, 15 ms: reading the 4.1 MB session record is the largest part, then the index, not the script |
 | `ask about=flows` once a session is read: the last of 10,000 exchanges, one value in no other (29 November) | 14.5 ms, most of it listing the values of each earlier exchange |
@@ -641,6 +641,29 @@ The playbooks:
       `all_captures` reads every one; no rerun on a new session's sockets (playbook 9);
       the OpenAPI export leaves message claims out without counting them; a socket's
       page is the tab's top document, not the frame that opened it
+      GraphQL, built (playbook 8a): `ask about=uncovered` gives each
+      operation a row of its own and covers it on its own, for an operation
+      named in a JSON body, one sent by GET (`?operationName=`, its document in
+      `?query=`) and a persisted query that names none
+      (`body.extensions.persistedQuery.sha256Hash=`, a body field inside
+      objects). `graphql_operation` names an operation's type and its root
+      fields, checked with graphql-parser on the captures that name it and
+      carry a document, through aliases and fragments; a persisted query is
+      not about it, and the reply counts those left out. A document is read up
+      to 256 KiB and 50 nested brackets, and not with a block string whose
+      indent holds whitespace outside ASCII, on which graphql-parser 0.4.1
+      panics (found by fuzzing), and the parse runs behind `catch_unwind`;
+      one not read makes the check inconclusive. A held one reruns on a
+      newer session's documents (playbook 9), and a moved address is
+      suggested.
+      Variables and responses are `request_body_schema` and `response_schema`
+      on the operation's endpoint. Tested on a hand-written session only.
+      GraphQL, open: a request that sends a document without `operationName` stays in
+      its address's row, since the index does not parse documents; a GET's
+      variables are JSON text in the query string, which no claim reads; a
+      persisted query sent by GET with no name is not split out; documents in
+      recovered code, which `code_facts` cannot hold without a new kind of
+      fact; introspection, which only the person may send
 - [x] **9. Compare two versions.** Rerun on a new session, plus which
       modules changed.
       Built: `ask about=changes` with two session ids, the older first, from

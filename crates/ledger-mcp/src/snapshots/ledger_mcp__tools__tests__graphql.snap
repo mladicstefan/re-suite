@@ -1,0 +1,48 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+ask about=uncovered
+seq 8
+uncovered: 5 of 5 endpoints, 7 of 7 captures
+uncovered  POST api.shop.example/graphql body.operationName=GetCart  3 captures  status 200  type application/json
+uncovered  GET api.shop.example/graphql?operationName=Search  1 capture  status 200  type application/json
+uncovered  GET shop.example/  1 capture  status 200  type text/html
+uncovered  POST api.shop.example/graphql body.extensions.persistedQuery.sha256Hash=9b4a2f0e8d7c6b5a49382716051f2e3d4c5b6a7980f1e2d3c4b5a69788796a5b  1 capture  status 200  type application/json
+uncovered  POST api.shop.example/graphql body.operationName=AddToCart  1 capture  status 200  type application/json
+end
+next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, and for a GraphQL operation a graphql_operation claim, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path
+
+propose on all captures: GetCart is a query of cart and me
+seq 10
+held         e560ab7829a8  `POST api.shop.example/graphql` requests that name operation `GetCart` carry a document in which it is a query selecting exactly `cart`, `me` at the root.
+1 capture that names `GetCart` carries no document, as a persisted query does, so it is not about this claim; claim bodies and responses with request_body_schema and response_schema
+
+propose on all captures: AddToCart is a query: wrong
+seq 12
+refuted      03308251ca40  `POST api.shop.example/graphql` requests that name operation `AddToCart` carry a document in which it is a query selecting exactly `addToCart` at the root.
+refuted by 43d8791afabc: `AddToCart` is a mutation
+
+propose on all captures: AddToCart is a mutation
+seq 14
+held         522ec6672054  `POST api.shop.example/graphql` requests that name operation `AddToCart` carry a document in which it is a mutation selecting exactly `addToCart` at the root.
+replaces refuted 03308251ca40; changed: /type was "query", now "mutation"
+
+propose on all captures: Search, sent by GET
+seq 16
+held         896bf62d57aa  `GET api.shop.example/graphql` requests that name operation `Search` carry a document in which it is a query selecting exactly `search` at the root.
+
+ask about=uncovered
+seq 16
+uncovered: 2 of 5 endpoints, 2 of 7 captures
+uncovered  GET shop.example/  1 capture  status 200  type text/html
+uncovered  POST api.shop.example/graphql body.extensions.persistedQuery.sha256Hash=9b4a2f0e8d7c6b5a49382716051f2e3d4c5b6a7980f1e2d3c4b5a69788796a5b  1 capture  status 200  type application/json
+covered    POST api.shop.example/graphql body.operationName=GetCart  3 captures  status 200  type application/json
+covered    GET api.shop.example/graphql?operationName=Search  1 capture  status 200  type application/json
+covered    POST api.shop.example/graphql body.operationName=AddToCart  1 capture  status 200  type application/json
+end
+next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, and for a GraphQL operation a graphql_operation claim, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path
+
+propose on all captures: the persisted query's response
+seq 18
+held         e50ad3e9f35c  200 responses to `POST api.shop.example/graphql body.extensions.persistedQuery.sha256Hash=9b4a2f0e8d7c6b5a49382716051f2e3d4c5b6a7980f1e2d3c4b5a69788796a5b` matc…

@@ -893,7 +893,7 @@ fn uncovered(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<
     out.push_str(if open.is_empty() {
         "next: no captured endpoint is left uncovered; export what holds with `ledger-cli <ledger> --openapi <file>`"
     } else {
-        "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path"
+        "next: for an uncovered endpoint, propose a status_set, response_schema, response_header or request_header claim on it as the row writes it, and for a GraphQL operation a graphql_operation claim, with all_captures=true; where one endpoint mixes pages and files, add `type=...` after its path"
     });
     Ok(stamp(snapshot, &out))
 }
@@ -3732,6 +3732,92 @@ mod tests {
             .iter()
             .all(|part| text.contains(part))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_graphql_playbook_applies_until_every_operation_is_covered() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let applies = || -> Result<bool, Box<dyn std::error::Error>> {
+            let listed =
+                ask(&store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(listed.contains("graphql  8a. GraphQL operations"))
+        };
+        // A mutation, a query sent by GET and persisted queries, as `ledger-capture web` writes them.
+        let file = dir.path().join("graphql.session");
+        std::fs::write(&file, include_str!("../tests/fixtures/graphql.session"))?;
+        let path = file.to_str().ok_or("path")?;
+        add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+        assert!(applies()?);
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+        };
+        let ask_uncovered = || ask(&store, About::Uncovered, None, None, None);
+        say("ask about=uncovered", ask_uncovered());
+        let graphql = "api.shop.example/graphql";
+        let operation = |method: &str, name: &str, kind, fields: &[&str]| Claim {
+            kind: ClaimKind::GraphqlOperation(ledger_core::GraphqlOperation {
+                endpoint: format!("{method} {graphql}"),
+                operation: name.into(),
+                operation_type: kind,
+                fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let (query, mutation) = (
+            ledger_core::OperationType::Query,
+            ledger_core::OperationType::Mutation,
+        );
+        for (what, claim) in [
+            (
+                "GetCart is a query of cart and me",
+                operation("POST", "GetCart", query, &["cart", "me"]),
+            ),
+            (
+                "AddToCart is a query: wrong",
+                operation("POST", "AddToCart", query, &["addToCart"]),
+            ),
+            (
+                "AddToCart is a mutation",
+                operation("POST", "AddToCart", mutation, &["addToCart"]),
+            ),
+            (
+                "Search, sent by GET",
+                operation("GET", "Search", query, &["search"]),
+            ),
+        ] {
+            say(
+                &format!("propose on all captures: {what}"),
+                propose_on_all(&store, claim),
+            );
+        }
+        say("ask about=uncovered", ask_uncovered());
+        assert!(
+            applies()?,
+            "the persisted query that names no operation is left"
+        );
+        let featured = Claim {
+            kind: ClaimKind::ResponseSchema(ledger_core::ResponseSchema {
+                endpoint: format!(
+                    "POST {graphql} body.extensions.persistedQuery.sha256Hash=9b4a2f0e8d7c6b5a49382716051f2e3d4c5b6a7980f1e2d3c4b5a69788796a5b"
+                ),
+                status: 200,
+                schema: rmcp::serde_json::json!({"required": ["data"]}),
+            }),
+            premises: BTreeSet::new(),
+        };
+        say(
+            "propose on all captures: the persisted query's response",
+            propose_on_all(&store, featured),
+        );
+        assert!(!applies()?);
+        insta::assert_snapshot!("graphql", log);
+        let text = ask(&store, About::Playbooks, None, Some("graphql"), None)
+            .map_err(|r| r.to_string())?;
+        assert!(text.contains("graphql_operation") && text.contains("Introspection"));
         Ok(())
     }
 

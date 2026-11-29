@@ -35,7 +35,7 @@ next: for an uncovered endpoint, propose a status_set, response_schema, ...
   (`body.operationName=...`, or `?operationName=...` when it is sent by GET), a JSON-RPC
   method (`body.method=...`), or a persisted query that sends only its hash
   (`body.extensions.persistedQuery.sha256Hash=...`). The address alone is the requests
-  that name none.
+  that name none. Playbook 8a says what to claim about a GraphQL operation.
 - `status` lists the statuses seen. `none` is a request that got no answer.
 - `type` lists the media types of the responses.
 - Uncovered rows come first, most captures first. A row is covered once a claim that is

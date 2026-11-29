@@ -12,7 +12,7 @@ target; all checks replay captures.
 - `crates/ledger-core`: pure sync model (claims, `admit`, events, verdicts, derived status, which tool run made which evidence, the `session` and `source_tree` records, a session's sockets with their messages, captured traffic grouped by endpoint and the operation it names, what changed between two sessions, places in a request or a response and where a request's values first appeared in its session (`flow`)). No IO.
 - `crates/ledger-os`: everything that differs by operating system, picked at compile time, including the confinement every outside tool runs in (bubblewrap on Linux; elsewhere no tool starts). No other crate uses `#[cfg]` on the system or `std::os`.
 - `crates/ledger-store`: SQLite WAL, single writer thread with group commit, published snapshots, append-only events, evidence files by hash.
-- `crates/ledger-checkers`: offline checkers behind the `Checker` trait, and `rerun`, which replays held claims on a new build's captures and records nothing.
+- `crates/ledger-checkers`: offline checkers behind the `Checker` trait, and `rerun`, which replays held claims on a new build's captures and records nothing. GraphQL documents are parsed with graphql-parser, within the limits the `ledger-rules` skill gives.
 - `crates/ledger-mcp`: stdio MCP server (propose, ask, explain, add_evidence, retract). Only crate with tokio.
   Its `runner` module is the one place that starts outside programs, each found by the absolute path in `LEDGER_TOOL_<ID>`,
   confined by `ledger_os::confined`, and stopped past its adapter's time, memory or output limit.
