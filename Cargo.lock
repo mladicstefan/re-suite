@@ -1055,6 +1055,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "insta",
+ "jsonschema",
  "ledger-checkers",
  "ledger-cli",
  "ledger-core",

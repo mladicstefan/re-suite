@@ -6,6 +6,7 @@
 mod chain;
 mod playbooks;
 mod runner;
+mod schema;
 mod tools;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use std::time::Instant;
 
 use ledger_core::{Claim, EvidenceKind};
 use ledger_store::Store;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::transport::stdio;
 use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
@@ -85,6 +87,8 @@ fn refused(r: &Rejection) -> ErrorData {
 #[derive(Clone)]
 struct LedgerServer {
     store: Arc<Store>,
+    /// Built once: rmcp caches the schemas it makes, not the ones `schema::plain` makes.
+    tools: ToolRouter<Self>,
 }
 
 impl LedgerServer {
@@ -116,7 +120,8 @@ impl LedgerServer {
 #[tool_router]
 impl LedgerServer {
     #[tool(
-        description = "File a typed claim; optionally replay it against evidence ids at once. Proposing the same claim twice is a no-op."
+        description = "File a typed claim; optionally replay it against evidence ids at once. Proposing the same claim twice is a no-op.",
+        input_schema = schema::plain::<ProposeArgs>()
     )]
     async fn propose(
         &self,
@@ -133,7 +138,8 @@ impl LedgerServer {
     }
 
     #[tool(
-        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which sessions the ledger holds and what they captured, which captured endpoints no claim covers, where a request's values came from, which playbooks apply, or what changed between two sessions. Lists come 50 rows at a time."
+        description = "Ask a fixed question: all claims, one claim, a subject, what is on hold, what a claim's failure would affect, which sessions the ledger holds and what they captured, which captured endpoints no claim covers, where a request's values came from, which playbooks apply, or what changed between two sessions. Lists come 50 rows at a time.",
+        input_schema = schema::plain::<AskArgs>()
     )]
     async fn ask(&self, Parameters(args): Parameters<AskArgs>) -> Result<String, ErrorData> {
         self.blocking("ask", move |store| {
@@ -149,7 +155,10 @@ impl LedgerServer {
         .await
     }
 
-    #[tool(description = "Why a claim has its status: premises, verdicts and counterexamples.")]
+    #[tool(
+        description = "Why a claim has its status: premises, verdicts and counterexamples.",
+        input_schema = schema::plain::<ExplainArgs>()
+    )]
     async fn explain(
         &self,
         Parameters(args): Parameters<ExplainArgs>,
@@ -159,7 +168,8 @@ impl LedgerServer {
     }
 
     #[tool(
-        description = "Store a saved local file as evidence, or what an outside tool prints for stored evidence; returns its id. A tool runs once per version and inputs, and can take minutes. A program given as binary_facts is read by Rizin."
+        description = "Store a saved local file as evidence, or what an outside tool prints for stored evidence; returns its id. A tool runs once per version and inputs, and can take minutes. A program given as binary_facts is read by Rizin.",
+        input_schema = schema::plain::<AddEvidenceArgs>()
     )]
     async fn add_evidence(
         &self,
@@ -184,7 +194,10 @@ impl LedgerServer {
             .await
     }
 
-    #[tool(description = "Withdraw a claim. History is kept; its dependents go on hold.")]
+    #[tool(
+        description = "Withdraw a claim. History is kept; its dependents go on hold.",
+        input_schema = schema::plain::<RetractArgs>()
+    )]
     async fn retract(
         &self,
         Parameters(args): Parameters<RetractArgs>,
@@ -201,7 +214,7 @@ impl LedgerServer {
     clippy::unused_async_trait_impl,
     reason = "fires inside rmcp::tool_handler expansion"
 )]
-#[tool_handler]
+#[tool_handler(router = self.tools)]
 impl ServerHandler for LedgerServer {}
 
 #[tokio::main(flavor = "current_thread")]
@@ -222,7 +235,10 @@ async fn main() -> anyhow::Result<()> {
     let rechecking = tokio::task::spawn_blocking(move || {
         tracing::info!(summary = tools::recheck(&rechecked, &stopping), "rechecked");
     });
-    let server = LedgerServer { store };
+    let server = LedgerServer {
+        store,
+        tools: LedgerServer::tool_router(),
+    };
     tracing::info!(%path, "ledger-mcp serving on stdio");
     let outcome = async {
         server.serve(stdio()).await?.waiting().await?;
