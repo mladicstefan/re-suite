@@ -111,5 +111,6 @@ ledger-cli <ledger.db> --openapi api.json
 
 ## What to do next
 
-- Playbook 6, tracing a captured request to the code that sent it, is not built yet.
+- Trace a captured request to the code that sent it, and check how a signed request is
+  signed (playbook 6).
 - `ask about=playbooks` lists what applies now.

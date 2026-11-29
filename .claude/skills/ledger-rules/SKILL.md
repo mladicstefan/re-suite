@@ -193,6 +193,9 @@ Every new `ClaimKind` variant needs all four, in the same change:
   of the script's tree that holds the byte, or says which of these is missing. The
   trace (`ask about=trace`) and the `sent_from` checker go through it. Never place a
   call a second way.
+- A call at an address that is also a page's is not placed (`Place::InPage`): the
+  browser counts an inline script's lines in the page, and the capture keeps no start.
+  Placing it in the script's own source would name a wrong module.
 - A `sent_from` claim is checked on sessions and the captures they recorded, and for
   a module on the script and its tree. `all_captures` gathers them in one place
   (`ledger-mcp`'s `sent_from_evidence`). Missing evidence for a module is refused

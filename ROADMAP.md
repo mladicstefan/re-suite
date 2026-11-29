@@ -194,6 +194,7 @@ once, on a ledger of 100,000 claims.
 | Status by plain recursion over 35 chained diamond dependencies | 24 million calls, 1.6 s, and about 11 times more for every 5 further levels; the core settles the same claim in 11 microseconds |
 | `ask about=uncovered` once the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims (28 November) | 19 ms: grouping 6 ms, coverage 13 ms |
 | `ask about=changes` once the captures are read: two sessions of 10,000 exchanges, 200 held claims rerun on the newer, 189 of them with no capture there (29 November) | comparison 16 ms; rerun 1.3 s, most of it the moved-endpoint search over every capture for each claim without one |
+| `ask about=trace` through the server: 10,000 requests to one endpoint in 20 stacks, a 640 KB script and its 97 modules (29 November) | 35 ms, the fastest of 40 runs (medians of two sets of 20: 35 and 45 ms); 32 ms with a 12 KB script, 6.2 ms with 1,000 requests; one capture, which reads the session and no index, 15 ms: reading the 4.1 MB session record is the largest part, then the index, not the script |
 
 What the baseline shows:
 
@@ -540,10 +541,39 @@ The playbooks:
       is in its extension, since OpenAPI responses are not a closed list. A
       body condition does not read a base64 body. Placeholders are named by
       position, `{id}` and `{id2}`
-- [ ] **6. Trace a request to its code.** From the session's record of
+- [x] **6. Trace a request to its code.** From the session's record of
       what started a request to the function in recovered source; a
       claim that an endpoint's requests start there; signing keys as
-      secret evidence
+      secret evidence.
+      Built: `ask about=trace` on an endpoint, with its scope, or one capture:
+      the requests every session recorded for it, grouped by identical stack,
+      most first, five stacks a page; each call with its function, address,
+      line and column, the module of the script's tree that holds it, the file
+      to read and 40 characters of the script there, or what is missing and the
+      call that adds it. One pure function places a call (`Session::place`).
+      `sent_from`: every recorded request to the endpoint had a call on its
+      stack in a script, and where given a module and a function of one call;
+      any call counts, not only the innermost. `all_captures` gives it the
+      sessions, their captures and for a module the script and its tree; a
+      module without a tree is refused (`tree_missing`). The playbook files a
+      signed request's key as `secret` evidence and checks `request_signature`,
+      as it was. A test runs Chromium from the flake on loopback on a page that
+      loads `cart.bundle.js`, imports the session, recovers it with Wakaru, and
+      finds the trace places each call in its module and the claim on module 318
+      holds on both requests while one on module 642 is refuted. On 10,000
+      requests in 20 stacks with a 640 KB script and its 97 modules the trace
+      takes 35 ms through the server, most of it reading the 4.1 MB session
+      record and the index; the check of a module claim 13 ms.
+      Open: a call in a script written inside a page is not placed, since the
+      browser counts its lines in the page and the capture keeps no start; a
+      worker's calls are left unplaced the same way, its address being its
+      requests' page. Function names in minified code and Wakaru's module names
+      change between builds, so a `sent_from` claim names a build; `ask about=changes`
+      counts it as not rerun, since a build of exchanges holds no stacks.
+      Every session is read whole for each trace. A HAR file records no stacks,
+      so a rerun on one finds no evidence for `sent_from`, and OpenAPI states
+      nothing of it. Where a signature is computed is the agent's reading of the
+      code; only the key and the parts are checked
 - [ ] **7. Sessions and login.** A flow claim: a value in one request
       comes from an earlier response or cookie
 - [ ] **8. GraphQL, WebSocket and WebAssembly.** Operations and frames as

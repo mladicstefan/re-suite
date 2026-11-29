@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 7] = [
+static PLAYBOOKS: [Playbook; 8] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -58,6 +58,13 @@ static PLAYBOOKS: [Playbook; 7] = [
         applies: holds_an_uncovered_endpoint,
         why: "the ledger holds captured exchanges whose endpoints no claim covers",
         text: include_str!("../../../playbooks/web/5-map-the-api.md"),
+    },
+    Playbook {
+        id: "trace-a-request",
+        title: "6. Trace a request to the code that sent it",
+        applies: holds_a_request_code_sent,
+        why: "a session holds a request with the stack of calls that sent it",
+        text: include_str!("../../../playbooks/web/6-trace-a-request.md"),
     },
     Playbook {
         id: "websocket",
@@ -147,6 +154,16 @@ fn holds_two_sessions_of_one_site(store: &Store, ledger: &Ledger) -> bool {
         sites[at + 1..]
             .iter()
             .any(|other| !hosts.is_disjoint(other))
+    })
+}
+
+/// A session whose record does not read records no stack: the trace skips it too.
+fn holds_a_request_code_sent(store: &Store, ledger: &Ledger) -> bool {
+    ledger.evidence_of(EvidenceKind::Session).any(|id| {
+        session(store, id).is_ok_and(|record| {
+            let mut sent = record.exchanges().iter();
+            sent.any(|sent| !sent.stack.is_empty())
+        })
     })
 }
 

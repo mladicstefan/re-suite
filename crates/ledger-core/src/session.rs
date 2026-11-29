@@ -96,6 +96,10 @@ impl Frame {
 pub enum Place<'a> {
     /// The session holds no script from the call's address.
     NoScript,
+    /// The call's address is a page's, so its script was written inside the page, or is
+    /// a worker's: the browser counts an inline script's lines and columns in the page,
+    /// and the session keeps no record of where in the page the script starts.
+    InPage,
     /// It holds this many, as a page's inline scripts all have the page's address, so
     /// which one the call is in is not known.
     Several(usize),
@@ -368,6 +372,9 @@ pub struct Session {
     /// Left out when empty, so a session from before sockets keeps its id.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     sockets: BTreeSet<EvidenceId>,
+    /// The pages the exchanges were sent for, read from them, never stored.
+    #[serde(skip)]
+    pages: BTreeSet<Address>,
 }
 
 #[derive(Deserialize)]
@@ -395,11 +402,13 @@ impl TryFrom<Parts> for Session {
         if !exchanges.is_sorted_by_key(|sent| sent.at) {
             return Err("the exchanges are not in the order they were sent".into());
         }
+        let pages = exchanges.iter().map(|sent| sent.page.clone()).collect();
         Ok(Self {
             header,
             exchanges,
             scripts,
             sockets,
+            pages,
         })
     }
 }
@@ -469,8 +478,14 @@ impl Session {
         source: impl FnOnce(&EvidenceId) -> Option<&'a str>,
         tree: impl FnOnce(&EvidenceId) -> Option<&'a SourceTree>,
     ) -> Place<'a> {
-        let script = match self.sources_at(&frame.script)[..] {
-            [] => return Place::NoScript,
+        let sources = self.sources_at(&frame.script);
+        if sources.is_empty() {
+            return Place::NoScript;
+        }
+        if self.pages.contains(&frame.script) {
+            return Place::InPage;
+        }
+        let script = match sources[..] {
             [script] => script,
             ref several => return Place::Several(several.len()),
         };
@@ -915,6 +930,9 @@ mod tests {
             script("https://shop.example/app.js", &app.replace('\n', "\\n")),
             script("https://shop.example/", "fetch('/a')"),
             script("https://shop.example/", "fetch('/b')"),
+            script("https://shop.example/x", "fetch('/x')"),
+            script("https://shop.example/y.js", "fetch('/y')"),
+            r#"{"exchange": {"at": 0, "page": "https://shop.example/x", "exchange": {"request": {"method": "GET", "url": "https://shop.example/x"}}}}"#.to_owned(),
         ]
         .join("\n");
         let session = Session::from_capture(file.as_bytes())?.session;
@@ -963,6 +981,12 @@ mod tests {
                 Some(&tree),
             ),
             placed(&frame("https://shop.example/", 1, 1)?, true, Some(&tree)),
+            placed(&frame("https://shop.example/x", 1, 1)?, true, Some(&tree)),
+            placed(
+                &frame("https://shop.example/y.js", 1, 1)?,
+                false,
+                Some(&tree),
+            ),
             placed(&frame(app_js, 1, 17)?, false, Some(&tree)),
             placed(&frame(app_js, 9, 1)?, true, Some(&tree)),
             placed(&frame(app_js, 1, u32::MAX)?, true, Some(&tree)),
@@ -977,6 +1001,11 @@ mod tests {
             [
                 "NoScript".to_owned(),
                 "Several(2)".to_owned(),
+                "InPage".to_owned(),
+                format!(
+                    "NoSource(EvidenceId(\"{}\"))",
+                    EvidenceId::of(b"fetch('/y')").as_str()
+                ),
                 format!("NoSource(EvidenceId(\"{id}\"))"),
                 format!("OffSource(EvidenceId(\"{id}\"))"),
                 format!("OffSource(EvidenceId(\"{id}\"))"),

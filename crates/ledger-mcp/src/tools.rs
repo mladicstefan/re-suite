@@ -1571,6 +1571,10 @@ impl Scripts {
                 None,
                 "no script from this address is in the session: only the person can capture it, with playbook 1".into(),
             ),
+            Place::InPage => (
+                None,
+                "this address is also a page's: the browser counts the lines of a script written inside a page in the page, and the session does not keep where the script starts, so the call is not placed".into(),
+            ),
             Place::Several(n) => (
                 None,
                 format!(
@@ -3089,6 +3093,45 @@ mod tests {
         let text = ask(&store, About::Playbooks, None, Some("map-the-api"), None)
             .map_err(|r| r.to_string())?;
         assert!(text.contains("ask about=uncovered") && text.contains("--openapi"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_trace_playbook_applies_once_a_session_holds_a_request_code_sent() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let applies = |store: &Store| -> Result<bool, Box<dyn std::error::Error>> {
+            let listed =
+                ask(store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(listed.contains("\ntrace-a-request  6. "))
+        };
+        let import = |name: &str, text: &str| -> Result<Store, Box<dyn std::error::Error>> {
+            let store = Store::open(dir.path().join(format!("{name}.db")))?;
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            let path = file.to_str().ok_or("path")?;
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+            Ok(store)
+        };
+        // Pages and API calls that no script sent, then a request a script's call sent.
+        let pages = import("api.session", include_str!("../tests/fixtures/api.session"))?;
+        assert!(!applies(&pages)?);
+        let sent = import(
+            "stack.session",
+            include_str!("../tests/fixtures/stack.session"),
+        )?;
+        assert!(applies(&sent)?);
+        let text = ask(&sent, About::Playbooks, None, Some("trace-a-request"), None)
+            .map_err(|r| r.to_string())?;
+        assert!(
+            [
+                "ask about=trace",
+                "\"kind\": \"sent_from\"",
+                "kind=secret",
+                "request_signature"
+            ]
+            .iter()
+            .all(|part| text.contains(part))
+        );
         Ok(())
     }
 

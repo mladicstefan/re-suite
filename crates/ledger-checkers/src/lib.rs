@@ -1459,17 +1459,25 @@ fn sent_reading(claim: &SentFrom, request: &Request<'_>, placed: &Placed<'_>) ->
         let Some(module) = &claim.module else {
             return Reading::Found;
         };
-        match placed_at(frame, request, placed) {
+        let place = placed_at(frame, request, placed);
+        match place {
             Some(Place::Module(_, _, path)) if path.as_str() == module => return Reading::Found,
             Some(Place::Module(..) | Place::NoModule(..)) => {}
             _ => {
-                unclear.get_or_insert(frame);
+                unclear.get_or_insert((frame, place));
             }
         }
     }
-    if let Some(frame) = unclear {
+    if let Some((frame, place)) = unclear {
+        let why = match place {
+            Some(Place::InPage) => {
+                "it is at a page's address, and the browser counts the lines of a script written inside a page in the page"
+            }
+            Some(Place::OffSource(_)) => "its line and column are not in the script",
+            _ => "the session holds no script, or several, from its address",
+        };
         return Reading::Unclear(format!(
-            "the call {} could not be placed in a module: its script is not the one the session parsed from that address, or the position is not in it",
+            "the call {} could not be placed in a module: {why}",
             call(frame, request, placed)
         ));
     }
@@ -3819,7 +3827,7 @@ mod tests {
             ),
             (
                 outcome((cart, None, APP_JS), &given(&past, &both)),
-                format!("inconclusive: the call {}:9:1 could not be placed in a module: its script is not the one the session parsed from that address, or the position is not in it", at("get")),
+                format!("inconclusive: the call {}:9:1 could not be placed in a module: its line and column are not in the script", at("get")),
             ),
             (outcome((cart, None, APP_JS), &given(&shop, &[source])), "no tree given of app.js".to_owned()),
             (outcome((cart, None, APP_JS), &given(&shop, &[recovered])), "no source given of app.js".to_owned()),

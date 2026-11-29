@@ -78,6 +78,5 @@ endpoint, not that it does, and not what the endpoint answers.
 - Map the API from the traffic you have (playbook 5): the claims about statuses,
   headers and bodies are there already.
 - Tell the person which addresses no capture shows, so they can capture them.
-- Playbook 6, tracing a captured request to the function that sent it, is not built
-  yet.
+- Trace a captured request to the module and the function that sent it (playbook 6).
 - `ask about=playbooks` lists what applies now.
