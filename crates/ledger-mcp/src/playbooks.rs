@@ -9,7 +9,7 @@ use ledger_core::{EvidenceId, EvidenceKind, HttpExchange, Ledger};
 use ledger_store::Store;
 
 use crate::runner::{AST_GREP, FINGERPRINT, WAKARU};
-use crate::tools::{Rejection, coverage, readable_exchange, recovered, reject, session};
+use crate::tools::{Rejection, coverage, made_from, readable_exchange, recovered, reject, session};
 
 struct Playbook {
     /// The name agents ask for it by.
@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 10] = [
+static PLAYBOOKS: [Playbook; 11] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -93,6 +93,13 @@ static PLAYBOOKS: [Playbook; 10] = [
         applies: holds_an_uncovered_operation,
         why: "a captured request names a GraphQL operation that no claim covers",
         text: include_str!("../../../playbooks/web/8a-graphql.md"),
+    },
+    Playbook {
+        id: "webassembly",
+        title: "8c. Read a WebAssembly module",
+        applies: holds_an_unread_module,
+        why: "a session holds a WebAssembly module that no facts were read from",
+        text: include_str!("../../../playbooks/web/8c-webassembly.md"),
     },
 ];
 
@@ -207,6 +214,17 @@ fn holds_a_signed_in_request(store: &Store, ledger: &Ledger) -> bool {
         session(store, id).map_or(true, |record| {
             let mut sent = record.exchanges().iter();
             sent.any(|s| readable_exchange(store, &s.exchange).is_some_and(signed_in))
+        })
+    })
+}
+
+/// A session whose record does not read counts too: listing its modules says why.
+fn holds_an_unread_module(store: &Store, ledger: &Ledger) -> bool {
+    let read = made_from(ledger, EvidenceKind::ModuleFacts);
+    ledger.evidence_of(EvidenceKind::Session).any(|id| {
+        session(store, id).map_or(true, |record| {
+            let mut modules = record.modules().iter();
+            modules.any(|module| !read.contains_key(&module.bytes))
         })
     })
 }

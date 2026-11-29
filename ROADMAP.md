@@ -620,8 +620,11 @@ The playbooks:
       The playbook applies to
       any session that sends a cookie, so it does not stop applying once its
       work is done
-- [ ] **8. GraphQL, WebSocket and WebAssembly.** Operations and frames as
-      claims; a module's imports and exports as facts
+- [x] **8. GraphQL, WebSocket and WebAssembly.** Operations and frames as
+      claims; a module's imports and exports as facts.
+      Ticked: each part's notes below say it is built and tested (8a on a
+      hand-written session, 8b and 8c with real Chromium on loopback), with what
+      it leaves open.
       WebSocket, built: `ledger-capture web` keeps each socket on an approved host
       with its messages in order (time, direction, text, or binary as base64), up to
       100,000 messages, 1 MiB a message and 16 MiB a socket, counting what it drops;
@@ -664,6 +667,36 @@ The playbooks:
       persisted query sent by GET with no name is not split out; documents in
       recovered code, which `code_facts` cannot hold without a new kind of
       fact; introspection, which only the person may send
+      WebAssembly, built (playbook 8c): the capture keeps each module a page
+      compiles once, as `artifact` evidence the session names with its address;
+      before, it was kept as an empty script. A proxy capture keeps each response
+      served as `application/wasm` as one, fetched where the browser's are
+      compiled. `ask about=evidence` lists the modules next to the scripts.
+      wasm-tools (`print --skeleton`) gives
+      `module_facts`: each import by both its names, each export, the kind and
+      signature of each, the memories, and the names of the custom sections.
+      `module_interface` is checked on them with the session that loaded the
+      module, and refuted with what the module has under the name or the
+      nearest names it has. wasm-decompile's text, much like C, is the one
+      module of a `source_tree`, laid out as a file; code search, a request's
+      trace, `sent_from` and the comparison of two sessions read only the trees
+      Wakaru recovered from scripts, so no call is placed in a module's text.
+      wabt's `wasm-objdump -x` was dropped: it prints names as they are, so a
+      name can forge a line.
+      Tested with real Chromium on loopback through the server, and on modules
+      of 1.2 and 1.9 MB from this machine: facts in 37 ms and text in 0.4 to
+      0.5 s through the server, 4.5 and 6.1 MB of text. Open: a module the page
+      compiles from bytes it holds (a `wasm://` address) is not tested; a
+      module past wasm-tools' own limits (a million functions) is refused, and
+      one whose text passes 64 MiB (about 20 MB of code, inferred) is stopped;
+      a failing tool's reason is not kept, so a truncated module is refused as
+      `tool_failed` with its exit status only; DWARF and a module's source map
+      are named among the custom sections, not read; a component is refused;
+      the glue script that supplies an import is found by the agent with
+      playbooks 3 and 4, not linked by the server; calls inside a module, and
+      which exports the page calls, are not traced; `ask about=changes` does not
+      compare a session's modules yet, so a module one session lacks or holds
+      other bytes of is not named there
 - [x] **9. Compare two versions.** Rerun on a new session, plus which
       modules changed.
       Built: `ask about=changes` with two session ids, the older first, from

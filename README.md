@@ -68,7 +68,7 @@ Only the first playbook touches the target, and only a person can start it.
 | 5 | Map the API from traffic | the ledger; openapi-spec-validator checks the export in a test | schema, status and header claims on endpoints scoped by media type and body field; an OpenAPI export of what holds |
 | 6 | Trace a request to the code that sends it | the session's stacks, then the tree from playbook 3 | `sent_from` claims on where an endpoint's requests start; a signing key as secret evidence and a `request_signature` claim |
 | 7 | Sessions and login | the ordered session | flow claims: this token came from that response |
-| 8 | GraphQL, WebSocket, WebAssembly | captures; graphql-parser; wabt, wasm-tools | operation and frame claims; for GraphQL (8a), each operation's type and root fields, with its variables and response |
+| 8 | GraphQL, WebSocket, WebAssembly | captures; graphql-parser; wabt, wasm-tools | operation and frame claims; for GraphQL (8a), each operation's type and root fields, with its variables and response; for WebAssembly (8c), a module's imports and exports as `module_interface` claims, and its code made readable |
 | 9 | Compare two versions | a second session | what holds, moved or failed; which modules changed |
 
 Each playbook is a file in `playbooks/web/`. An agent asks the server which ones apply
@@ -90,7 +90,10 @@ modules as files), playbook 4 (ast-grep's fixed rule set on a source tree,
 shows), playbook 5 (endpoints scoped by media type and body field, `ask
 about=uncovered`, and `ledger-cli --openapi`), the WebSocket part of playbook 8
 (each socket a page opened, with its messages, as `socket` evidence; `message_schema`;
-a socket summed up by `ask`), playbook 9 (`ask about=changes` between two sessions,
+a socket summed up by `ask`), the WebAssembly part of playbook 8 (each module
+a page compiles, or a proxy sees served as WebAssembly, kept in its session;
+wasm-tools' `module_facts`, `module_interface`, and wasm-decompile's text as a file),
+playbook 9 (`ask about=changes` between two sessions,
 with the held claims rerun on the newer), playbook 6 (the trace of a captured request
 to the module of recovered code that sent it, `ask about=trace`, and the claim that an
 endpoint's requests are sent from there, `sent_from`), playbook 7 (`flows_from`, and `ask

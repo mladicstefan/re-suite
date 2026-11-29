@@ -2201,6 +2201,11 @@ mod tests {
     -> TestResult {
         let dir = tempfile::tempdir()?;
         let (store, session, module) = with_priced(dir.path())?;
+        let playbooks = |subject| crate::tools::ask(&store, About::Playbooks, None, subject, None);
+        let listed = playbooks(None).map_err(|r| r.to_string())?;
+        assert!(listed.contains("\nwebassembly  8c. "), "{listed}");
+        let text = playbooks(Some("webassembly")).map_err(|r| r.to_string())?;
+        assert!(text.contains("tool=wasm-tools"), "{text}");
         let inputs = BTreeSet::from([module.clone()]);
         let program = std::env::var_os(WASM_TOOLS.env);
         let ran = derive_with(Arc::clone(&store), &WASM_TOOLS, program, inputs.clone()).await;
@@ -2236,6 +2241,8 @@ mod tests {
         let again = derive_with(Arc::clone(&store), &WASM_TOOLS, nowhere, inputs).await;
         assert_eq!(again.map_err(|r| r.to_string())?, output);
         assert_eq!(store.snapshot().seq, seq, "the cached run logged an event");
+        let listed = playbooks(None).map_err(|r| r.to_string())?;
+        assert!(!listed.contains("webassembly"), "{listed}");
 
         // A claim on the facts, with the session that says which module was at the address.
         let given = [&output, &session];
