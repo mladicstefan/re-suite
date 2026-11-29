@@ -65,15 +65,16 @@ pub(crate) fn host(text: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Captures the session once `answer` gives the first host, and returns what to tell
-/// the person. `answer` is `None` when nobody is at a terminal to be asked.
+/// Captures the session on the hosts `--host` approves, once `tell` has told the person
+/// what is about to happen, and returns what to tell them after. `tell` is `None` when
+/// nobody is at a terminal.
 ///
 /// # Errors
-/// An address is on a host not approved, the file exists, nobody answers or the
-/// answer is wrong, the browser fails, or what it recorded does not read back.
+/// An address is on a host not approved, the file exists, nobody is at a terminal,
+/// the browser fails, or what it recorded does not read back.
 pub fn capture(
     args: &Args,
-    answer: Option<impl FnOnce(&str) -> std::io::Result<String>>,
+    tell: Option<impl FnOnce(&str) -> std::io::Result<()>>,
     chromium: Option<OsString>,
 ) -> anyhow::Result<String> {
     let approved: BTreeSet<String> = args.hosts.iter().cloned().collect();
@@ -102,26 +103,18 @@ pub fn capture(
     );
     let program = (chromium.map(PathBuf::from).filter(|path| path.is_absolute()))
         .with_context(|| format!("`{CHROMIUM}` does not hold Chromium's absolute path; run this inside the flake's shell (`nix develop`)"))?;
-    let first = &args.hosts[0];
     let window = if args.headed {
         " in a window for you to use; the capture ends when you close it"
     } else {
         ""
     };
-    let question = format!(
+    let notice = format!(
         "About to start Chromium{window} and load {}.\n\
-         Requests go to {} and nowhere else; one to any other host is refused and listed.\n\
-         Type the first host, `{first}`, to go ahead: ",
+         Requests go to {} and nowhere else; one to any other host is refused and listed.",
         args.addresses.join(", "),
         list(&approved),
     );
-    crate::gate(
-        answer,
-        &question,
-        first,
-        "the first host",
-        "nothing was sent",
-    )?;
+    crate::notify(tell, &notice, "nothing was sent")?;
     let started = Instant::now();
     let mut browser = Browser::start(&program, &approved, args.headed, TICK)?;
     let mut recorder = Recorder::new(approved);
@@ -1042,14 +1035,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
 
-    type Never = fn(&str) -> std::io::Result<String>;
+    type Never = fn(&str) -> std::io::Result<()>;
 
     fn refusal(result: anyhow::Result<String>) -> String {
         result.map_or_else(|e| format!("{e:#}"), |ok| format!("NOT REFUSED: {ok}"))
     }
 
     #[test]
-    fn nobody_at_a_terminal_and_a_wrong_answer_start_no_browser() -> anyhow::Result<()> {
+    fn nobody_at_a_terminal_starts_no_browser() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let args = |address: &str| Args {
             hosts: vec!["shop.example".into()],
@@ -1064,22 +1057,25 @@ mod tests {
             refusal(capture(&shop, None::<Never>, nowhere())),
             "a live capture is taken by a person at a terminal, and this is not one; nothing was sent"
         );
-        let wrong = capture(&shop, Some(|_: &str| Ok("yes\n".into())), nowhere());
-        assert_eq!(
-            refusal(wrong),
-            "that is not the first host; nothing was sent"
-        );
-        let right = capture(
+        let mut told = String::new();
+        let started = capture(
             &shop,
-            Some(|_: &str| Ok("shop.example\n".into())),
+            Some(|notice: &str| {
+                told = notice.to_owned();
+                Ok(())
+            }),
             nowhere(),
         );
         assert!(
-            refusal(right).starts_with("starting Chromium at /no/such/chromium"),
+            refusal(started).starts_with("starting Chromium at /no/such/chromium"),
             "the gate let nothing through"
         );
+        assert!(
+            told.contains("Requests go to shop.example and nowhere else"),
+            "{told}"
+        );
         assert!(!shop.out.exists());
-        // What can be checked before the question is, and nothing is asked then.
+        // What can be checked before the person is told is, and nothing is told then.
         let elsewhere = args("https://elsewhere.example/");
         let refused = refusal(capture(&elsewhere, None::<Never>, nowhere()));
         assert!(refused.contains("which you have not approved"), "{refused}");
@@ -1212,11 +1208,7 @@ mod tests {
             out: dir.path().join("shop.session"),
             addresses: vec![format!("http://{shop}/")],
         };
-        let told = capture(
-            &args,
-            Some(|_: &str| Ok(format!("{shop}\n"))),
-            Some(chromium),
-        )?;
+        let told = capture(&args, Some(|_: &str| Ok(())), Some(chromium))?;
         let captured =
             Session::from_capture(&std::fs::read(&args.out)?).map_err(anyhow::Error::msg)?;
         Ok((shop, told, captured))
@@ -1382,11 +1374,7 @@ load();
             out: dir.path().join("shop.session"),
             addresses: vec![format!("http://{shop}/")],
         };
-        let told = capture(
-            &args,
-            Some(|_: &str| Ok(format!("{shop}\n"))),
-            Some(chromium.clone()),
-        )?;
+        let told = capture(&args, Some(|_: &str| Ok(())), Some(chromium.clone()))?;
 
         let file = std::fs::read(&args.out)?;
         let captured = Session::from_capture(&file).map_err(anyhow::Error::msg)?;
@@ -1450,11 +1438,7 @@ load();
         assert!(asked.contains(&"/api/items".to_owned()), "{asked:?}");
 
         // A capture is never written over another.
-        let again = refusal(capture(
-            &args,
-            Some(|_: &str| Ok(format!("{shop}\n"))),
-            Some(chromium),
-        ));
+        let again = refusal(capture(&args, Some(|_: &str| Ok(())), Some(chromium)));
         assert!(again.contains("exists already"), "{again}");
         assert_eq!(std::fs::read(&args.out)?, file);
         Ok(())
@@ -1490,8 +1474,7 @@ load().then(load).then(({instance}) => fetch("/api/total?cents=" + instance.expo
             out: dir.path().join("priced.session"),
             addresses: vec![format!("http://{shop}/")],
         };
-        let answer = Some(|_: &str| Ok(format!("{shop}\n")));
-        let told = capture(&args, answer, Some(chromium))?;
+        let told = capture(&args, Some(|_: &str| Ok(())), Some(chromium))?;
         assert!(
             told.contains(", 0 sockets and 1 WebAssembly modules in"),
             "{told}"

@@ -8,9 +8,10 @@ sent each request, and the source of every script the pages ran.
 reach the part of the site you need. Everything else is done on saved evidence; this
 is the one step that contacts the site.
 
-**You cannot run the capture.** Only a person at a terminal can. The tool asks them
-to type the first host before anything is sent, and it stops when nobody is there to
-answer. Do not try to get past that question, and do not fetch the site yourself.
+**You cannot run the capture.** Only a person at a terminal can. The hosts they name
+with `--host` are their approval, and the tool stops before anything is sent when
+nobody is at a terminal. Do not try to get past that, and do not fetch the site
+yourself.
 
 ## Ask the person to run this
 

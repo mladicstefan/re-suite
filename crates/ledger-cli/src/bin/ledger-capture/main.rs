@@ -2,11 +2,13 @@
 //! running process with what they saw on screen (`memory`), or a browser session on
 //! hosts they name (`web`), or another client's traffic through a proxy (`proxy`).
 //!
-//! Only a person at a terminal can take a capture: the tool asks them to type a name
-//! before it reads or sends anything. The server and its agents cannot.
+//! Only a person at a terminal can take a capture, and nothing is read or sent without
+//! one. `memory` asks them to type the process's name first; `web` and `proxy` take
+//! the hosts named with `--host` as approved and say what is about to happen. The
+//! server and its agents cannot take one.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead as _, IsTerminal as _};
+use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
@@ -131,18 +133,19 @@ fn main() -> anyhow::Result<()> {
         std::io::stdin().lock().read_line(&mut line)?;
         Ok(line)
     };
+    let tell = |notice: &str| writeln!(std::io::stderr(), "{notice}");
     let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     let told = match command {
         Command::Memory(args) => capture(&args, at_terminal.then_some(ask))?,
         // Nothing is looked up on PATH: the flake's shell names Chromium by its store path.
         Command::Web(args) => web::capture(
             &args,
-            at_terminal.then_some(ask),
+            at_terminal.then_some(tell),
             std::env::var_os(web::CHROMIUM),
         )?,
         Command::Proxy(args) => proxy::capture(
             &args,
-            at_terminal.then_some(ask),
+            at_terminal.then_some(tell),
             std::env::var_os(proxy::MITMPROXY),
             &std::sync::Arc::default(),
             |ready| eprintln!("{}", ready.told()),

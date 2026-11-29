@@ -207,17 +207,18 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - What the person saw travels in the capture's first line, so it is under the
   evidence's hash. A layout field named like a seen value must read as it.
 - A browser session is captured by `ledger-capture web` only, for a person at a
-  terminal who names the hosts with `--host` and types the first one; `memory` and
-  `web` share one gate. Chromium is found by `LEDGER_TOOL_CHROMIUM`, gets a new
-  profile and the cache off, and keeps the person's environment (a window needs
-  their display). A request to any other host is refused before it is sent, by the
+  terminal who names the hosts with `--host`. Nothing is asked: naming them is the
+  approval, and the tool says what is about to happen before it starts. Like
+  `memory`, it starts nothing when nobody is at a terminal. Chromium is found by
+  `LEDGER_TOOL_CHROMIUM`, gets a new profile and the cache off, and keeps the
+  person's environment (a window needs their display). A request to any other host is refused before it is sent, by the
   protocol's fetch interception on every page, and no host and port but the approved
   ones resolves (`--host-resolver-rules`, one `MAP` per approved port; `EXCLUDE` would
   pass every port). The protocol holds no WebSocket for approval, so the resolver is
   what stops a socket to another host or port. The refused hosts are listed in the
   session, never fetched.
-- Another client's traffic is captured by `ledger-capture proxy` only, behind the
-  same gate. mitmdump is found by `LEDGER_TOOL_MITMPROXY`, runs with an empty
+- Another client's traffic is captured by `ledger-capture proxy` only, approved and
+  refused as `web` is. mitmdump is found by `LEDGER_TOOL_MITMPROXY`, runs with an empty
   environment, our addon (`tools/mitmproxy/capture.py`, compiled in) and its own
   state in a private directory, and listens on loopback unless the person names an
   address. A connection to an address no approved host has is refused in the
@@ -228,7 +229,7 @@ Every new `ClaimKind` variant needs all four, in the same change:
   loopback, and no file in the repository names a real target.
 - The browser capture is also `ledger-cli`'s library, so that the server's
   whole-chain test (`ledger-mcp`'s `chain.rs`) captures a page on loopback the way
-  the tool's own test does, by passing the answer. `ledger-mcp` takes it as a
+  the tool's own test does, as if a person were at a terminal. `ledger-mcp` takes it as a
   dev-dependency only; the server never links it and never starts a browser.
 
 ## One place says where a recorded call is

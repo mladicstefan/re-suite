@@ -102,8 +102,7 @@ fn captured(
         out: dir.join("shop.session"),
         addresses: vec![format!("http://{shop}/"), format!("http://{shop}/")],
     };
-    let answer = Some(|_: &str| Ok(format!("{shop}\n")));
-    web::capture(&args, answer, Some(chromium)).map_err(|e| format!("{e:#}"))?;
+    web::capture(&args, Some(|_: &str| Ok(())), Some(chromium)).map_err(|e| format!("{e:#}"))?;
     Ok((args.out, shop))
 }
 
@@ -284,8 +283,7 @@ async fn a_module_chromium_compiled_is_read_and_claims_on_its_interface_are_chec
         out: dir.path().join("priced.session"),
         addresses: vec![format!("http://{shop}/")],
     };
-    let answer = Some(|_: &str| Ok(format!("{shop}\n")));
-    web::capture(&args, answer, Some(chromium)).map_err(|e| format!("{e:#}"))?;
+    web::capture(&args, Some(|_: &str| Ok(())), Some(chromium)).map_err(|e| format!("{e:#}"))?;
 
     let store = Arc::new(Store::open(dir.path().join("l.db"))?);
     let path = args.out.to_str().ok_or("path")?;

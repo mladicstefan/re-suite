@@ -102,16 +102,17 @@ impl Ready {
     }
 }
 
-/// Captures through mitmproxy once `answer` gives the first host, until `stop` is set
-/// or Ctrl-C sets it, and returns what to tell the person. `ready` is told where the
-/// proxy listens. `answer` is `None` when nobody is at a terminal to be asked.
+/// Captures through mitmproxy on the hosts `--host` approves, once `tell` has told the
+/// person what is about to happen, until `stop` is set or Ctrl-C sets it, and returns
+/// what to tell them after. `ready` is told where the proxy listens. `tell` is `None`
+/// when nobody is at a terminal.
 ///
 /// # Errors
-/// Nobody answers, or not with the first host; the file exists already; mitmdump is not
-/// where its variable says, or ends before it listens; the capture does not read back.
+/// Nobody is at a terminal; the file exists already; mitmdump is not where its variable
+/// says, or ends before it listens; the capture does not read back.
 pub fn capture(
     args: &Args,
-    answer: Option<impl FnOnce(&str) -> std::io::Result<String>>,
+    tell: Option<impl FnOnce(&str) -> std::io::Result<()>>,
     mitmdump: Option<OsString>,
     stop: &Arc<AtomicBool>,
     ready: impl FnOnce(&Ready) + Send + 'static,
@@ -132,21 +133,13 @@ pub fn capture(
             state.display()
         );
     }
-    let first = &args.hosts[0];
-    let question = format!(
+    let notice = format!(
         "About to start mitmproxy at {} for a client you set to use it.\n\
-         Connections go to {} and nowhere else; one to any other host is refused and listed.\n\
-         Type the first host, `{first}`, to go ahead: ",
+         Connections go to {} and nowhere else; one to any other host is refused and listed.",
         args.listen,
         list(&approved),
     );
-    crate::gate(
-        answer,
-        &question,
-        first,
-        "the first host",
-        "nothing was sent",
-    )?;
+    crate::notify(tell, &notice, "nothing was sent")?;
     ledger_os::on_interrupt(stop).context("taking Ctrl-C to end the capture")?;
     let started = Instant::now();
     let recorder = run(args, &program, Recorder::new(approved), stop, ready)?;
@@ -517,7 +510,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, mpsc};
 
-    type Never = fn(&str) -> std::io::Result<String>;
+    type Never = fn(&str) -> std::io::Result<()>;
 
     fn refusal(result: anyhow::Result<String>) -> String {
         result.map_or_else(|e| format!("{e:#}"), |ok| format!("NOT REFUSED: {ok}"))
@@ -534,32 +527,27 @@ mod tests {
     }
 
     #[test]
-    fn nobody_at_a_terminal_and_a_wrong_answer_start_no_proxy() -> anyhow::Result<()> {
+    fn nobody_at_a_terminal_starts_no_proxy() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let shop = args(&["shop.example"], dir.path().join("shop.session"));
         let ending = Arc::default();
         // Were mitmproxy started, the refusal would be that it is not there.
         let nowhere = || Some(OsString::from("/no/such/mitmdump"));
-        let with = |args: &Args, answer: Option<Never>, program| {
-            refusal(capture(args, answer, program, &ending, |_| {}))
+        let with = |args: &Args, tell: Option<Never>, program| {
+            refusal(capture(args, tell, program, &ending, |_| {}))
         };
         assert_eq!(
             with(&shop, None, nowhere()),
             "a live capture is taken by a person at a terminal, and this is not one; nothing was sent"
         );
-        let yes: Never = |_| Ok("yes\n".into());
-        assert_eq!(
-            with(&shop, Some(yes), nowhere()),
-            "that is not the first host; nothing was sent"
-        );
-        let right: Never = |_| Ok("shop.example\n".into());
-        let started = with(&shop, Some(right), nowhere());
+        let told: Never = |_| Ok(());
+        let started = with(&shop, Some(told), nowhere());
         assert!(
             started.starts_with("starting mitmproxy at /no/such/mitmdump"),
             "{started}"
         );
         assert!(!shop.out.exists());
-        // What can be checked before the question is, and nothing is asked then.
+        // What can be checked before the person is told is, and nothing is told then.
         let on_path = with(&shop, None, Some("mitmdump".into()));
         assert!(on_path.contains("absolute path"), "{on_path}");
         let state = dir.path().join("state");
@@ -880,24 +868,23 @@ mod tests {
         ("/logo.gif", "content-type: image/gif", b"GIF89a\x01\x00"),
     ];
 
-    /// Starts a capture on a thread of its own, answered as a person would, and returns
-    /// where the proxy listens, the authority a client trusts, and what ends the capture
-    /// as Ctrl-C does.
+    /// Starts a capture on a thread of its own, as a person at a terminal would, and
+    /// returns where the proxy listens, the authority a client trusts, and what ends the
+    /// capture as Ctrl-C does.
     fn start(
         args: Args,
         mitmdump: OsString,
     ) -> anyhow::Result<(SocketAddr, PathBuf, impl FnOnce() -> anyhow::Result<String>)> {
-        let first = format!("{}\n", args.hosts[0]);
         let ending = Arc::new(AtomicBool::new(false));
         let (tell, ready) = mpsc::channel();
         let (finish, done) = mpsc::channel();
         let flag = Arc::clone(&ending);
         std::thread::spawn(move || {
-            let answer = Some(move |_: &str| Ok(first));
+            let told = Some(|_: &str| Ok(()));
             let ready = move |ready: &Ready| {
                 let _ = tell.send((ready.listening, ready.authority.clone()));
             };
-            let _ = finish.send(capture(&args, answer, Some(mitmdump), &flag, ready));
+            let _ = finish.send(capture(&args, told, Some(mitmdump), &flag, ready));
         });
         let (proxy, authority) = ready.recv_timeout(Duration::from_secs(60))?;
         let end = move || {
