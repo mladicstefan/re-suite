@@ -30,6 +30,48 @@ nix develop -c cargo run --release -p ledger-cli --bin ledger-capture -- \
 
 Say which hosts you need and why. Ask for as few as the task needs.
 
+## A client that is not a browser page
+
+Use the proxy when the client is a phone app, a desktop program or a command-line
+tool. mitmproxy runs on the person's computer and the client sends through it.
+
+It records less than the browser:
+
+- No stack. A proxy sees the traffic, not the code that sent it, so playbook 6
+  cannot trace its requests to code.
+- Scripts only as they were fetched. A JavaScript response is kept as a script;
+  code built into the app, or written inside a page, is not.
+- Nothing behind certificate pinning. An app that pins its certificate refuses the
+  proxy's, and those requests fail. mitmproxy's messages say so.
+- No WebSocket messages. The request that opens a socket is kept; what is sent on it
+  is not.
+- Nothing that does not use the proxy. Some apps ignore the system's proxy setting.
+
+Ask the person to run this:
+
+```
+nix develop -c cargo run --release -p ledger-cli --bin ledger-capture -- \
+  proxy --host <host> [--host <host> ...] [--listen <address>] [--state <dir>] <file>
+```
+
+- `--host` as for the browser. A connection to any other host is refused before it
+  is opened, and the host is listed as blocked.
+- `--listen` is `127.0.0.1:8080` unless they name another. A phone needs the
+  computer's address on their network, such as `0.0.0.0:8080`; anyone on that
+  network can then use the proxy, for the approved hosts only.
+- The tool prints where mitmproxy listens and where its certificate authority is.
+  The person sets the client's HTTP and HTTPS proxy to that address. For HTTPS they
+  trust the authority on the client, or open `http://mitm.it` through the proxy.
+  Nothing on their computer trusts it.
+- `--state <dir>` keeps the authority, so a phone trusts it once. Without it a new
+  one is made and deleted with each capture.
+- `--server-ca <file>` checks the hosts' certificates against that authority
+  instead of the public ones: for a staging server with its own.
+- They use the client, then press Ctrl-C. The file is written then.
+
+**While they capture, you do nothing.** Do not start the proxy, set a client to use
+it or send anything through it. Wait for the file.
+
 ## What comes back
 
 The tool prints the file it wrote, how many exchanges, scripts and sockets it holds,
@@ -43,7 +85,8 @@ The reply counts the exchanges, scripts and sockets, lists the approved and bloc
 hosts, and names the session's evidence. Each exchange is now `http_exchange` evidence,
 each script's source is `artifact` evidence and each WebSocket is `socket` evidence,
 named in the session by id. A socket to a host that was not approved was never opened;
-its host is listed as blocked.
+its host is listed as blocked. A session by mitmproxy names each request's own
+address as its page, and no stacks.
 
 ## What to do next
 

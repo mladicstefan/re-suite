@@ -2365,9 +2365,10 @@ fn read_whole(path: &str, max: u64) -> Result<Vec<u8>, Rejection> {
     Ok(bytes)
 }
 
-/// Stores a capture file from `ledger-capture web`: each exchange as `http_exchange`
-/// evidence, each script's source as `artifact`, each socket as `socket`, then the
-/// session record that names them by id. A file that is not a capture records nothing.
+/// Stores a capture file from `ledger-capture web` or `proxy`: each exchange as
+/// `http_exchange` evidence, each script's source as `artifact`, each socket as
+/// `socket`, then the session record that names them by id. A file that is not a
+/// capture records nothing.
 fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
     let bytes = read_whole(path, Session::MAX_CAPTURE as u64)?;
     let captured = Session::from_capture(&bytes).map_err(|why| {
@@ -2375,7 +2376,7 @@ fn add_session(store: &Store, path: &str) -> Result<String, Rejection> {
             "evidence_malformed",
             "path",
             format!("It is not a capture file: {why}."),
-            "Nothing was recorded. A session is the file a person writes with `ledger-capture web`; give that file.",
+            "Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.",
         )
     })?;
     drop(bytes);

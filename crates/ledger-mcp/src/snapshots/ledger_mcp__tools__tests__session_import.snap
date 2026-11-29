@@ -22,10 +22,10 @@ evidence 7e3507778945  200  GET https://shop.example/api/cart
 end
 
 a HAR file given as a session
-REJECTED evidence_malformed [path]: It is not a capture file: a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web`; give that file.
+REJECTED evidence_malformed [path]: It is not a capture file: a capture file starts with a `session` line; line 1, column 6: unknown variant `log`, expected one of `session`, `exchange`, `script`, `socket`. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.
 
 a request to a host nobody approved
-REJECTED evidence_malformed [path]: It is not a capture file: line 5: a request to elsewhere.example, which was not approved. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web`; give that file.
+REJECTED evidence_malformed [path]: It is not a capture file: line 5: a request to elsewhere.example, which was not approved. Next: Nothing was recorded. A session is the file a person writes with `ledger-capture web` or `ledger-capture proxy`; give that file.
 
 its script stored as a secret already
 REJECTED evidence_other_kind [e99df52da3d6]: These bytes are already stored as secret, and stored evidence keeps its kind. Next: Nothing was recorded. Cite the evidence under the kind it has, or tell the human if that kind is wrong.

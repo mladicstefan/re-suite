@@ -108,7 +108,8 @@ Every new `ClaimKind` variant needs all four, in the same change:
 ## Outside tools run in one place
 - Only `ledger-mcp`'s `runner` module starts a process. Checkers, the store and
   the CLI never do; a checker reads what a tool printed from stored evidence. The
-  one exception is `ledger-capture web`, which starts Chromium for a person (below).
+  exceptions are `ledger-capture web` and `proxy`, which start Chromium and
+  mitmproxy for a person (below).
 - A tool is one entry in `runner::ADAPTERS` and its output parser. Adding one
   changes nothing else but the flake.
 - A program is found only by the absolute path in `LEDGER_TOOL_<ID>`, which
@@ -145,8 +146,9 @@ Every new `ClaimKind` variant needs all four, in the same change:
   of what the tool prints and stops it past that (`tool_over_output`).
 - Not confined: the size of files a tool writes in its own directory, memory the
   kernel holds for it outside its processes (pipes, `memfd`), which system calls
-  it makes (no seccomp filter), and the CPU it uses until its time limit. `ledger-capture web` and its browser are
-  started by a person, not by the runner, and are not confined.
+  it makes (no seccomp filter), and the CPU it uses until its time limit. `ledger-capture web` and its browser, and
+  `ledger-capture proxy` and mitmproxy, are started by a person, not by the runner,
+  and are not confined.
 - What it prints is stored as evidence and logged as `Event::Derived`: the tool,
   the version it reported, the inputs and the output, all evidence the ledger
   holds. The same tool, version and inputs never run twice. A file stored as it
@@ -180,6 +182,14 @@ Every new `ClaimKind` variant needs all four, in the same change:
   pass every port). The protocol holds no WebSocket for approval, so the resolver is
   what stops a socket to another host or port. The refused hosts are listed in the
   session, never fetched.
+- Another client's traffic is captured by `ledger-capture proxy` only, behind the
+  same gate. mitmdump is found by `LEDGER_TOOL_MITMPROXY`, runs with an empty
+  environment, our addon (`tools/mitmproxy/capture.py`, compiled in) and its own
+  state in a private directory, and listens on loopback unless the person names an
+  address. A connection to an address no approved host has is refused in the
+  addon's `server_connect`, the hook every connection mitmproxy opens passes before
+  the name is looked up; the refused hosts are listed in the session. The addon only
+  refuses and reports; `ledger-capture` writes the capture file and holds its limits.
 - A real host's name is given at run time only. Tests serve their own site on
   loopback, and no file in the repository names a real target.
 - The browser capture is also `ledger-cli`'s library, so that the server's

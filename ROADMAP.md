@@ -314,8 +314,9 @@ checks and 10 s for solver checks, both configurable per claim kind.
   limit; past either it is stopped, with a rejection code of its own.
   Not confined yet: the size of what it writes in its own directory,
   kernel memory outside its processes (pipes, `memfd`), and system calls
-  (no seccomp filter). The browser of `ledger-capture web` is started by
-  a person, outside the runner, and is not confined.
+  (no seccomp filter). The browser of `ledger-capture web` and the
+  mitmproxy of `ledger-capture proxy` are started by a person, outside the
+  runner, and are not confined.
 - Nothing executes code from a target in Phases 1 to 3. Emulation arrives
   later, behind approval.
 - Secrets supplied by the user, such as signing keys, are stored as
@@ -469,7 +470,16 @@ The playbooks:
       mitmproxy serves clients that are not browsers. The result is a
       session: exchanges in order, the script and line that started each,
       and every script's source.
-      Built: `ledger-capture web` and `session` evidence, tested on loopback; not yet mitmproxy or a real capture
+      Built: `ledger-capture web` and `session` evidence, tested on loopback.
+      `ledger-capture proxy`: mitmdump with our addon, which refuses a
+      connection to any address no approved host has in `server_connect`,
+      before the name is looked up; tested on loopback over HTTP and HTTPS
+      with curl, an approved site behind a second mitmproxy for TLS, and a
+      host nobody approved that saw no connection. A JavaScript response is
+      kept as a script, bodies over 8 MiB and decoded bodies over it are not
+      kept, and Ctrl-C ends it. Open: a real capture, browser or proxy; the
+      proxy records no stacks and no WebSocket messages, and sees nothing
+      behind certificate pinning
 - [ ] **2. Fingerprint the stack.** Offline, on a session: frameworks,
       servers, CDNs and bot walls from headers, cookies, HTML and script
       addresses, and libraries with versions from script contents. A
