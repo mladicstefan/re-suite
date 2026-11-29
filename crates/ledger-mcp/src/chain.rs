@@ -4,6 +4,9 @@
 //! claim that the endpoint's requests are sent from there is checked. Lines,
 //! columns, byte offsets and module ranges all meet here, so this is where they are
 //! proven on positions the browser counted, not on ones written by hand.
+//!
+//! And the same for a WebAssembly module: Chromium compiles it, the session keeps its
+//! bytes, wasm-tools reads its interface, and a claim on it is checked.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -11,10 +14,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
 use ledger_cli::web::{self, Args};
-use ledger_core::{Claim, ClaimKind, EvidenceId, EvidenceKind, SentFrom, Session, Verdict};
+use ledger_core::module_facts::{Item, Way};
+use ledger_core::{
+    Claim, ClaimKind, EvidenceId, EvidenceKind, ModuleInterface, SentFrom, Session, Verdict,
+};
 use ledger_store::Store;
 
-use crate::runner::{self, WAKARU};
+use crate::runner::{self, WAKARU, WASM_TOOLS};
 use crate::tools::{self, About};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -27,7 +33,7 @@ fn bundle() -> String {
 }
 
 /// A site on a loopback port that answers each path from a table.
-fn serve(pages: Vec<(&'static str, &'static str, String)>) -> std::io::Result<u16> {
+fn serve(pages: Vec<(&'static str, &'static str, Vec<u8>)>) -> std::io::Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     let pages = Arc::new(pages);
@@ -40,7 +46,7 @@ fn serve(pages: Vec<(&'static str, &'static str, String)>) -> std::io::Result<u1
     Ok(port)
 }
 
-fn answer(stream: &TcpStream, pages: &[(&str, &str, String)]) -> std::io::Result<()> {
+fn answer(stream: &TcpStream, pages: &[(&str, &str, Vec<u8>)]) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
     let (mut line, mut rest) = (String::new(), String::new());
     reader.read_line(&mut line)?;
@@ -50,14 +56,15 @@ fn answer(stream: &TcpStream, pages: &[(&str, &str, String)]) -> std::io::Result
     }
     let path = line.split_whitespace().nth(1).unwrap_or_default();
     let found = pages.iter().find(|(at, ..)| *at == path);
-    let (status, kind, body) = found.map_or(("404 Not Found", "text/plain", ""), |page| {
-        ("200 OK", page.1, page.2.as_str())
+    let (status, kind, body) = found.map_or(("404 Not Found", "text/plain", &[][..]), |page| {
+        ("200 OK", page.1, page.2.as_slice())
     });
     write!(
         &mut &*stream,
-        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
-    )
+    )?;
+    (&mut &*stream).write_all(body)
 }
 
 /// The rows of a trace's calls, each as its function and the rest of its line.
@@ -80,7 +87,7 @@ fn captured(
         (
             "/static/js/main.js",
             "text/javascript; charset=utf-8",
-            bundle(),
+            bundle().into_bytes(),
         ),
         (
             "/v1/cart/me",
@@ -226,6 +233,120 @@ async fn a_request_chromium_sent_is_traced_to_its_module_and_held_to_come_from_t
         counterexample.detail.contains("`o` at ")
             && counterexample.detail.contains(" in module-318.js"),
         "{counterexample:?}"
+    );
+    Ok(())
+}
+
+/// The module the WebAssembly tests compile, built from `pricing.wat` beside it.
+const PRICING: &[u8] = include_bytes!("../tests/fixtures/pricing.wasm");
+
+/// A page that compiles [`PRICING`], gives it what it imports, and sends the cart's
+/// total the module works out.
+const PRICED: &str = r#"<html><head><script>
+const env = {now: () => Date.now(), log: () => {}, memory: new WebAssembly.Memory({initial: 1})};
+WebAssembly.instantiateStreaming(fetch("/pricing.wasm"), {env})
+  .then(({instance}) => fetch("/api/total?cents=" + instance.exports.total(2, 150)));
+</script></head><body>shop</body></html>"#;
+
+/// The last verdict on a `module_interface` claim, proposed on `evidence`.
+fn interface(
+    store: &Store,
+    claim: ModuleInterface,
+    evidence: &[&EvidenceId],
+) -> Result<Option<Verdict>, String> {
+    let claim = Claim {
+        kind: ClaimKind::ModuleInterface(claim),
+        premises: BTreeSet::new(),
+    };
+    let evidence: Vec<String> = evidence.iter().map(ToString::to_string).collect();
+    let reply = tools::propose(store, claim, &evidence).map_err(|r| r.to_string())?;
+    let ledger = &store.snapshot().ledger;
+    let short = (reply.lines().nth(1)).and_then(|row| row.split_whitespace().nth(1));
+    let id = short.and_then(|short| ledger.claims_starting(short).next());
+    Ok(id.and_then(|id| ledger.verdicts(id).last().cloned()))
+}
+
+#[tokio::test]
+async fn a_module_chromium_compiled_is_read_and_claims_on_its_interface_are_checked() -> TestResult
+{
+    let dir = tempfile::tempdir()?;
+    let chromium = std::env::var_os(web::CHROMIUM)
+        .ok_or("`LEDGER_TOOL_CHROMIUM` is not set: run the tests inside `nix develop`")?;
+    let port = serve(vec![
+        ("/", "text/html", PRICED.into()),
+        ("/pricing.wasm", "application/wasm", PRICING.to_vec()),
+        ("/api/total?cents=300", "application/json", b"{}".to_vec()),
+    ])?;
+    let shop = format!("127.0.0.1:{port}");
+    let args = Args {
+        hosts: vec![shop.clone()],
+        headed: false,
+        out: dir.path().join("priced.session"),
+        addresses: vec![format!("http://{shop}/")],
+    };
+    let answer = Some(|_: &str| Ok(format!("{shop}\n")));
+    web::capture(&args, answer, Some(chromium)).map_err(|e| format!("{e:#}"))?;
+
+    let store = Arc::new(Store::open(dir.path().join("l.db"))?);
+    let path = args.out.to_str().ok_or("path")?;
+    let imported = tools::add_evidence(&store, EvidenceKind::Session, path);
+    let imported = imported.map_err(|r| r.to_string())?;
+    assert!(imported.contains(", WebAssembly modules 1, "), "{imported}");
+    let session = (store.snapshot().ledger)
+        .evidence_of(EvidenceKind::Session)
+        .next()
+        .cloned()
+        .ok_or("no session")?;
+    let module = EvidenceId::of(PRICING);
+    let kind = store.snapshot().ledger.evidence_kind(&module);
+    assert_eq!(
+        kind,
+        Some(EvidenceKind::Artifact),
+        "the module is no evidence"
+    );
+    let facts = runner::derive(Arc::clone(&store), &WASM_TOOLS, [module].into()).await;
+    let facts = facts.map_err(|r| r.to_string())?;
+    let read = tools::made(&store, &facts).map_err(|r| r.to_string())?;
+    for line in [
+        "imports 3, exports 3, memories 1: 1; custom sections: build_id, name",
+        "import \"env\" \"now\"  func () -> (f64)",
+        "import \"env\" \"log\"  func (i32, i32) -> ()",
+        "import \"env\" \"memory\"  memory 1",
+        "export \"tax_rate\"  global f32",
+        "export \"total\"  func (i32, i32) -> (i32)",
+        "export \"discount\"  func (f64) -> (f64)",
+    ] {
+        assert!(read.lines().any(|l| l == line), "{line} is not in\n{read}");
+    }
+
+    let claim = |way, from: Option<&str>, name: &str, item, signature: &str| ModuleInterface {
+        module: format!("http://{shop}/pricing.wasm"),
+        direction: way,
+        from: from.map(Into::into),
+        name: name.into(),
+        item,
+        signature: Some(signature.into()),
+    };
+    let given = [&facts, &session];
+    let total = claim(
+        Way::Export,
+        None,
+        "total",
+        Item::Func,
+        "(i32, i32) -> (i32)",
+    );
+    let held = interface(&store, total, &given)?;
+    assert!(matches!(held, Some(Verdict::Held { .. })), "{held:?}");
+    let memory = claim(Way::Import, Some("env"), "memory", Item::Memory, "1");
+    let held = interface(&store, memory, &given)?;
+    assert!(matches!(held, Some(Verdict::Held { .. })), "{held:?}");
+    let wrong = claim(Way::Export, None, "total", Item::Func, "(f64) -> (f64)");
+    let Some(Verdict::Refuted { counterexample }) = interface(&store, wrong, &given)? else {
+        return Err("the wrong signature was not refuted".into());
+    };
+    assert_eq!(
+        counterexample.detail,
+        "the module exports `total`, a func `(i32, i32) -> (i32)`, not `(f64) -> (f64)`"
     );
     Ok(())
 }

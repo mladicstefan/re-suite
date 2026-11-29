@@ -1,0 +1,6 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "format!(\"{}\\n{}\", total.sentence(), now.sentence())"
+---
+The WebAssembly module at `https://shop.example/pricing.wasm` exports `total`, a func `(i32, i32) -> (i32)` (as wasm-tools reads the module's bytes).
+The WebAssembly module at `https://shop.example/pricing.wasm` imports `now` from `env`, a func that the page loading it must supply (as wasm-tools reads the module's bytes).

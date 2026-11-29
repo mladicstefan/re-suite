@@ -627,13 +627,15 @@ mod tests {
 
     /// Every program the flake's shell names for the runner, and what makes it print its version.
     #[cfg(target_os = "linux")]
-    const TOOLS: [(&str, &str); 6] = [
+    const TOOLS: [(&str, &str); 8] = [
         ("LEDGER_TOOL_RIZIN", "-v"),
         ("LEDGER_TOOL_WAKARU", "--version"),
         ("LEDGER_TOOL_WEBCRACK", "--version"),
         ("LEDGER_TOOL_RETIRE", "--version"),
         ("LEDGER_TOOL_AST_GREP", "--version"),
         ("LEDGER_TOOL_FINGERPRINT", "--version"),
+        ("LEDGER_TOOL_WASM_TOOLS", "--version"),
+        ("LEDGER_TOOL_WASM_DECOMPILE", "--version"),
     ];
 
     #[cfg(target_os = "linux")]

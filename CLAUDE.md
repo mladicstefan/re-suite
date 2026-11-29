@@ -9,7 +9,7 @@ status and a counterexample when it fails. Nothing is ever sent to a live
 target; all checks replay captures.
 
 ## Crate map
-- `crates/ledger-core`: pure sync model (claims, `admit`, events, verdicts, derived status, which tool run made which evidence, the `session` and `source_tree` records, a session's sockets with their messages, captured traffic grouped by endpoint and the operation it names, what changed between two sessions, places in a request or a response and where a request's values first appeared in its session (`flow`)). No IO.
+- `crates/ledger-core`: pure sync model (claims, `admit`, events, verdicts, derived status, which tool run made which evidence, the `session`, `source_tree` and `module_facts` records, a session's sockets with their messages, captured traffic grouped by endpoint and the operation it names, what changed between two sessions, places in a request or a response and where a request's values first appeared in its session (`flow`)). No IO.
 - `crates/ledger-os`: everything that differs by operating system, picked at compile time, including the confinement every outside tool runs in (bubblewrap on Linux; elsewhere no tool starts). No other crate uses `#[cfg]` on the system or `std::os`.
 - `crates/ledger-store`: SQLite WAL, single writer thread with group commit, published snapshots, append-only events, evidence files by hash.
 - `crates/ledger-checkers`: offline checkers behind the `Checker` trait, and `rerun`, which replays held claims on a new build's captures and records nothing. GraphQL documents are parsed with graphql-parser, within the limits the `ledger-rules` skill gives.
@@ -19,6 +19,7 @@ target; all checks replay captures.
   An adapter reads inputs of one kind, or one session with the evidence it names written beside it (`fingerprint`).
   A tool may leave files under `out`; each kept file becomes `artifact` evidence and one record names them (`wakaru`).
   A `source_tree`'s modules are laid out for agents to read under `<ledger>.sources/<tree id>/`.
+  A WebAssembly module is read, never run: `wasm-tools` gives its `module_facts`, `wasm-decompile` its text as a `source_tree`.
   `ask about=trace` places each call a session recorded in a module of its script's tree (`Session::place`).
 - `crates/ledger-cli`: prints claims with status from a ledger file, and writes what holds as OpenAPI (`--openapi`). `ledger-capture` takes what only a person may capture: `memory` of a running process, a `web` session in Chromium, another client's traffic through mitmproxy (`proxy`). Its second binary, `ledger-capture`, is how a person takes a live capture.
   The `web` capture is also its library, for ledger-mcp's whole-chain test (`chain.rs`), and `proxy` sits beside it there; the server never links it.

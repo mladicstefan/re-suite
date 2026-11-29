@@ -23,8 +23,8 @@ use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
     BinaryFacts, Capture, CheckerRef, Claim, ClaimId, ClaimKind, CodeFacts, CoreError, Endpoint,
-    Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, Ledger, Session, SourceTree,
-    Status, TechnologyFacts, Verdict, admit, url_host_and_path,
+    Event, EvidenceId, EvidenceKind, HttpExchange, HttpRequest, Ledger, ModuleFacts, Session,
+    SourceTree, Status, TechnologyFacts, Verdict, admit, url_host_and_path,
 };
 use ledger_store::{Snapshot, Store, StoreError};
 use schemars::JsonSchema;
@@ -164,7 +164,7 @@ impl From<CheckError> for Rejection {
                 "evidence_not_applicable",
                 id,
                 format!("It is {what}, which the claim says nothing about."),
-                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, code facts with the session that loaded their script, or sessions with the captures they recorded.",
+                "The claim is filed but unchecked. Replay only evidence the claim is about: captures of its endpoint and status, an analysis that recovered its caller, code or module facts with the session that loaded their script or module, or sessions with the captures they recorded.",
             ),
             CheckError::ScriptMissing(id) => reject(
                 "script_missing",
@@ -2270,9 +2270,65 @@ pub fn made(store: &Store, output: &EvidenceId) -> Result<String, Rejection> {
             })?;
             body.push_str(&searched(store, &facts)?);
         }
+        Some(EvidenceKind::ModuleFacts) => {
+            let facts = ModuleFacts::read(&stored()?).map_err(|why| {
+                let next = "Tell the human: the stored record no longer reads.";
+                reject("evidence_malformed", output, format!("{why}."), next)
+            })?;
+            body.push_str(&interface_of(&facts));
+        }
         _ => {}
     }
     Ok(stamp(&store.snapshot(), &body))
+}
+
+/// How many imports, exports and memories the module has and the names of its custom
+/// sections, then each import and export with its signature, up to a page of each.
+fn interface_of(facts: &ModuleFacts) -> String {
+    let custom: Vec<&str> = facts.custom.iter().map(String::as_str).collect();
+    let custom = match custom.as_slice() {
+        [] => "none".to_owned(),
+        custom => custom.join(", "),
+    };
+    let mut out = format!(
+        "\nimports {}, exports {}, memories {}: {}; custom sections: {custom}",
+        facts.imports.len(),
+        facts.exports.len(),
+        facts.memories.len(),
+        facts.memories.join(", "),
+    );
+    // A name is untrusted and can be long: shown quoted, with its escapes, and cut.
+    let name = |name: &str| format!("{:?}", cut(name, SHOWN_ENDPOINT));
+    for import in facts.imports.iter().take(PAGE) {
+        let (from, item) = (name(&import.module), import.item.keyword());
+        let _ = write!(
+            out,
+            "\nimport {from} {}  {item} {}",
+            name(&import.name),
+            import.signature
+        );
+    }
+    for export in facts.exports.iter().take(PAGE) {
+        let item = export.item.keyword();
+        let _ = write!(
+            out,
+            "\nexport {}  {item} {}",
+            name(&export.name),
+            export.signature
+        );
+    }
+    let more = [
+        ("imports", facts.imports.len()),
+        ("exports", facts.exports.len()),
+    ];
+    for (what, all) in more.into_iter().filter(|(_, all)| *all > PAGE) {
+        let _ = write!(
+            out,
+            "\nand {} more {what}: the module's text lists them all (add_evidence kind=source_tree tool=wasm-decompile)",
+            all - PAGE
+        );
+    }
+    out
 }
 
 /// Lays the modules of the tree `id` out as files under `<ledger>.sources/<id>`, once,
@@ -2389,11 +2445,24 @@ fn searched(store: &Store, facts: &CodeFacts) -> Result<String, Rejection> {
     Ok(out)
 }
 
-/// The tree recovered from each script, by any tool at any version.
+/// Evidence of `kind` a tool made from each input, by any tool at any version: the tree
+/// recovered from a script or a module, the facts read in a module.
+pub fn made_from(ledger: &Ledger, kind: EvidenceKind) -> BTreeMap<&EvidenceId, &EvidenceId> {
+    let made = ledger.evidence_of(kind);
+    let from = |made| Some((ledger.derivation_of(made)?.1.first()?, made));
+    made.filter_map(from).collect()
+}
+
+/// The tree Wakaru recovered from each script, at any version: the trees of JavaScript,
+/// which a request's call can be placed in and two versions of a script compared by. A
+/// WebAssembly module's text from wasm-decompile is a tree too, and none of these.
 pub fn recovered(ledger: &Ledger) -> BTreeMap<&EvidenceId, &EvidenceId> {
-    let trees = ledger.evidence_of(EvidenceKind::SourceTree);
-    let from = |tree| Some((ledger.derivation_of(tree)?.1.first()?, tree));
-    trees.filter_map(from).collect()
+    let mut trees = made_from(ledger, EvidenceKind::SourceTree);
+    let by_wakaru = |tree: &&EvidenceId| {
+        (ledger.derivation_of(tree)).is_some_and(|(tool, _)| tool.id == runner::WAKARU.id)
+    };
+    trees.retain(|_, tree| by_wakaru(tree));
+    trees
 }
 
 /// The record of the session `id`.
@@ -2476,8 +2545,11 @@ fn scripts_of(
     let cursor = (after.map(|text| only(ledger.evidence_starting(text), text, unknown_evidence)))
         .transpose()?;
     let trees = recovered(ledger);
-    let modules = held
-        .values()
+    let (texts, facts) = (
+        made_from(ledger, EvidenceKind::SourceTree),
+        made_from(ledger, EvidenceKind::ModuleFacts),
+    );
+    let modules = (held.values())
         .filter(|h| matches!(h, Held::Modules(_)))
         .count();
     let mut out = format!(
@@ -2495,6 +2567,12 @@ fn scripts_of(
             let stored = store.evidence(source)?;
             Ok(stored.map_or_else(|| "missing".into(), |s| format!("{} bytes", s.len())))
         };
+        let made = |made: &BTreeMap<&EvidenceId, &EvidenceId>, what: &str| {
+            made.get(source).map_or_else(
+                || format!("no {what} yet"),
+                |m| format!("{what} {}", short(m.as_str())),
+            )
+        };
         match held {
             Held::Socket => {
                 let socket = stored_socket(store, source)?;
@@ -2503,14 +2581,12 @@ fn scripts_of(
             }
             Held::Modules(modules) => {
                 let address = addresses(modules.iter().map(|m| m.address.as_str()));
-                let _ = writeln!(out, "module {id}  {}  {address}", size()?);
+                let (facts, text) = (made(&facts, "facts"), made(&texts, "text"));
+                let _ = writeln!(out, "module {id}  {}  {address}  {facts}; {text}", size()?);
             }
             Held::Scripts(scripts) => {
                 let address = addresses(scripts.iter().map(|s| s.address.as_str()));
-                let tree = trees.get(source).map_or_else(
-                    || "no tree yet".into(),
-                    |t| format!("tree {}", short(t.as_str())),
-                );
+                let tree = made(&trees, "tree");
                 let map = match scripts.iter().find_map(|s| s.source_map.as_ref()) {
                     None => String::new(),
                     Some(SourceMap::Inline) => {
@@ -2747,6 +2823,10 @@ pub fn add_evidence(store: &Store, kind: EvidenceKind, path: &str) -> Result<Str
         EvidenceKind::Socket => Some((
             "A socket comes only from the session a person captured it in.",
             "Nothing was recorded. Give the capture file with add_evidence kind=session.",
+        )),
+        EvidenceKind::ModuleFacts => Some((
+            "Module facts are made only by the wasm-tools tool, from a WebAssembly module in this ledger.",
+            "Nothing was recorded. Call add_evidence kind=module_facts tool=wasm-tools inputs=[<module id>].",
         )),
         _ => None,
     };
@@ -4407,7 +4487,7 @@ mod tests {
         let script = &script.scripts().first().ok_or("no script")?.source;
         let rows = [
             format!(
-                "module {}  283 bytes  https://shop.example/pricing.wasm",
+                "module {}  283 bytes  https://shop.example/pricing.wasm  no facts yet; no text yet",
                 short(module.as_str())
             ),
             format!(

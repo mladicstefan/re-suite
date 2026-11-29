@@ -19,8 +19,8 @@ use ledger_checkers::{MAX_PARSED_EVIDENCE, RIZIN_COMMANDS, rizin_facts};
 use ledger_core::code_facts::{Call, entries, literal, method, template_of};
 use ledger_core::source_tree::{Module, ModulePath, Split};
 use ledger_core::{
-    CodeFacts, Event, EvidenceId, EvidenceKind, Session, SourceTree, Technology, TechnologyFacts,
-    ToolRef,
+    CodeFacts, Event, EvidenceId, EvidenceKind, ModuleFacts, Session, SourceTree, Technology,
+    TechnologyFacts, ToolRef,
 };
 use ledger_os::TempDir;
 use ledger_store::{Store, StoreError};
@@ -212,8 +212,128 @@ pub static AST_GREP: Adapter = Adapter {
     known: OnceLock::new(),
 };
 
+/// wasm-tools prints one WebAssembly module in the text format with every function
+/// body and data segment left out (`print --skeleton`): what it imports, defines and
+/// exports, each name in quotes, and its custom sections. It reads the module, never
+/// runs it. wabt's `wasm-objdump -x` was tried too and dropped: it prints names as they
+/// are, so a name holding a line break or ` <- ` can forge a line, and an import from
+/// `a.b` named `c.d` reads as `a.b.c.d`.
+pub static WASM_TOOLS: Adapter = Adapter {
+    id: "wasm-tools",
+    env: "LEDGER_TOOL_WASM_TOOLS",
+    version: &["--version"],
+    rules: "",
+    reads: Reads::Inputs(1, EvidenceKind::Artifact),
+    named: "",
+    args: wasm_tools_args,
+    limit: Duration::from_secs(60),
+    // 12 MiB, in 14 ms, on a module of 1.9 MB.
+    memory: 1024 * MIB,
+    // 308 KB for that module: one line per function.
+    printed: 64 * MIB,
+    output: EvidenceKind::ModuleFacts,
+    parse: wasm_tools_output,
+    turn: Semaphore::const_new(1),
+    known: OnceLock::new(),
+};
+
+/// wabt's `wasm-decompile` writes one WebAssembly module as readable code much like C:
+/// every function with its body, its loads and stores, and the names the module keeps.
+/// The text is kept as one module of a `source_tree`, laid out as a file for agents to
+/// read. It reads the module, never runs it.
+pub static WASM_DECOMPILE: Adapter = Adapter {
+    id: "wasm-decompile",
+    env: "LEDGER_TOOL_WASM_DECOMPILE",
+    version: &["--version"],
+    rules: "",
+    reads: Reads::Inputs(1, EvidenceKind::Artifact),
+    named: "",
+    args: wasm_decompile_args,
+    limit: Duration::from_secs(120),
+    // 91 MiB, in 0.43 s, on a module of 1.9 MB.
+    memory: 2048 * MIB,
+    // 6.1 MB for that module, about three times its size; as much as one file a tool leaves.
+    printed: MAX_WRITTEN_FILE,
+    output: EvidenceKind::SourceTree,
+    parse: wasm_decompile_output,
+    turn: Semaphore::const_new(1),
+    known: OnceLock::new(),
+};
+
 /// Every outside tool. The next one is an entry here and its output parser.
-static ADAPTERS: [&Adapter; 4] = [&RIZIN, &FINGERPRINT, &WAKARU, &AST_GREP];
+static ADAPTERS: [&Adapter; 6] = [
+    &RIZIN,
+    &FINGERPRINT,
+    &WAKARU,
+    &AST_GREP,
+    &WASM_TOOLS,
+    &WASM_DECOMPILE,
+];
+
+fn wasm_tools_args(files: &[PathBuf]) -> Vec<OsString> {
+    let print = ["print", "--skeleton"].map(OsString::from);
+    let files = files.iter().map(|file| file.clone().into_os_string());
+    print.into_iter().chain(files).collect()
+}
+
+/// What wasm-tools read in the module, as stored `module_facts`.
+fn wasm_tools_output(
+    _: &Store,
+    tool: &ToolRef,
+    inputs: &BTreeSet<EvidenceId>,
+    printed: &[u8],
+    _: Wrote,
+) -> Result<Made, Rejection> {
+    let unusable = |why: String| {
+        let message = format!("wasm-tools's output cannot be used: {why}.");
+        reject("tool_output_unreadable", tool.id.as_str(), message, FAILED)
+    };
+    let module = inputs.first().cloned();
+    let module = module.ok_or_else(|| unusable("it read no module".into()))?;
+    let text = std::str::from_utf8(printed).map_err(|_| unusable("it is not UTF-8".into()))?;
+    let facts = ModuleFacts::from_skeleton(tool.clone(), module, text).map_err(unusable)?;
+    checkable(tool, &facts).map(Made::alone)
+}
+
+fn wasm_decompile_args(files: &[PathBuf]) -> Vec<OsString> {
+    files
+        .iter()
+        .map(|file| file.clone().into_os_string())
+        .collect()
+}
+
+/// The text wasm-decompile printed, as `artifact` evidence, and the `source_tree` that
+/// names it as the one module recovered from the whole module.
+fn wasm_decompile_output(
+    store: &Store,
+    tool: &ToolRef,
+    inputs: &BTreeSet<EvidenceId>,
+    printed: &[u8],
+    _: Wrote,
+) -> Result<Made, Rejection> {
+    let unusable = |why: String| {
+        let message = format!("wasm-decompile's output cannot be used: {why}.");
+        reject("tool_output_unreadable", tool.id.as_str(), message, FAILED)
+    };
+    let module = inputs.first().cloned();
+    let module = module.ok_or_else(|| unusable("it read no module".into()))?;
+    let length = store.evidence(&module)?.map(|bytes| bytes.len());
+    let length = length.ok_or_else(|| unknown_evidence(module.as_str()))?;
+    let whole = 0..u64::try_from(length).unwrap_or(u64::MAX);
+    let path = ModulePath::new(format!("{module}.dcmp")).map_err(unusable)?;
+    let text = Module {
+        source: EvidenceId::of(printed),
+        ranges: vec![whole],
+    };
+    let modules = BTreeMap::from([(path, text)]);
+    let (format, split) = ("webassembly".to_owned(), Split::Structural);
+    let tree = SourceTree::new(tool.clone(), module, format, split, modules).map_err(unusable)?;
+    let record = checkable(tool, &tree)?;
+    Ok(Made {
+        beside: vec![printed.to_vec()],
+        record,
+    })
+}
 
 /// The sandbox stops the analysis from running commands or writing files.
 fn rizin_args(files: &[PathBuf]) -> Vec<OsString> {
@@ -2024,6 +2144,256 @@ mod tests {
         // Only the tool makes code facts.
         let given = crate::tools::add_evidence(&store, EvidenceKind::CodeFacts, "facts.json");
         assert_eq!(given.err().map(|r| r.code), Some("evidence_made_by_tool"));
+        Ok(())
+    }
+
+    /// A session written by hand whose page compiles `pricing.wasm`.
+    const PRICED: &str = include_str!("../tests/fixtures/priced.session");
+    /// The module, built from `pricing.wat` beside it.
+    const PRICING: &[u8] = include_bytes!("../tests/fixtures/pricing.wasm");
+
+    /// A ledger holding [`PRICED`], imported as an agent imports one, with the ids of
+    /// the session and of the module.
+    fn with_priced(
+        dir: &Path,
+    ) -> Result<(Arc<Store>, EvidenceId, EvidenceId), Box<dyn std::error::Error>> {
+        let store = Store::open(dir.join("l.db"))?;
+        let file = dir.join("priced.session");
+        std::fs::write(&file, PRICED)?;
+        crate::tools::add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?)
+            .map_err(|r| r.to_string())?;
+        let ledger = &store.snapshot().ledger;
+        let session = ledger.evidence_of(EvidenceKind::Session).next().cloned();
+        let module = EvidenceId::of(PRICING);
+        Ok((Arc::new(store), session.ok_or("no session")?, module))
+    }
+
+    /// Files `claim` on the facts and the session, and returns the first two lines of
+    /// the reply: its status row and, when refuted, the counterexample.
+    fn proposed(
+        store: &Store,
+        claim: ledger_core::ModuleInterface,
+        evidence: &[&EvidenceId],
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let claim = ledger_core::Claim {
+            kind: ledger_core::ClaimKind::ModuleInterface(claim),
+            premises: BTreeSet::new(),
+        };
+        let evidence: Vec<String> = evidence.iter().map(ToString::to_string).collect();
+        let reply = crate::tools::propose(store, claim, &evidence).map_err(|r| r.to_string())?;
+        let lines: Vec<&str> = reply.lines().skip(1).take(2).collect();
+        Ok(lines.join("\n"))
+    }
+
+    fn exported(name: &str, signature: Option<&str>) -> ledger_core::ModuleInterface {
+        ledger_core::ModuleInterface {
+            module: "https://shop.example/pricing.wasm".into(),
+            direction: ledger_core::module_facts::Way::Export,
+            from: None,
+            name: name.into(),
+            item: ledger_core::module_facts::Item::Func,
+            signature: signature.map(Into::into),
+        }
+    }
+
+    #[tokio::test]
+    async fn wasm_tools_reads_what_a_module_imports_and_exports_once_and_claims_check_on_it()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, session, module) = with_priced(dir.path())?;
+        let inputs = BTreeSet::from([module.clone()]);
+        let program = std::env::var_os(WASM_TOOLS.env);
+        let ran = derive_with(Arc::clone(&store), &WASM_TOOLS, program, inputs.clone()).await;
+        let output = ran.map_err(|r| r.to_string())?;
+        let facts = ModuleFacts::read(&store.evidence(&output)?.ok_or("not stored")?)?;
+        assert_eq!(facts.module, module);
+        let reply = crate::tools::made(&store, &output).map_err(|r| r.to_string())?;
+        let expected = format!(
+            "made by wasm-tools {} from evidence {}\n\
+             imports 3, exports 3, memories 1: 1; custom sections: build_id, name\n\
+             import \"env\" \"now\"  func () -> (f64)\n\
+             import \"env\" \"log\"  func (i32, i32) -> ()\n\
+             import \"env\" \"memory\"  memory 1\n\
+             export \"tax_rate\"  global f32\n\
+             export \"total\"  func (i32, i32) -> (i32)\n\
+             export \"discount\"  func (f64) -> (f64)",
+            facts.tool.version,
+            &module.as_str()[..12]
+        );
+        assert!(reply.ends_with(&expected), "{reply}\nexpected\n{expected}");
+        let tool = ToolRef {
+            id: WASM_TOOLS.id.into(),
+            version: WASM_TOOLS.known.get().ok_or("no version")?.clone(),
+        };
+        assert_eq!(facts.tool, tool);
+        assert_eq!(
+            store.snapshot().ledger.derivation_of(&output),
+            Some((&tool, &inputs))
+        );
+        // The second call finds the run made: a process started now would fail.
+        let seq = store.snapshot().seq;
+        let nowhere = Some("/no/such/program".into());
+        let again = derive_with(Arc::clone(&store), &WASM_TOOLS, nowhere, inputs).await;
+        assert_eq!(again.map_err(|r| r.to_string())?, output);
+        assert_eq!(store.snapshot().seq, seq, "the cached run logged an event");
+
+        // A claim on the facts, with the session that says which module was at the address.
+        let given = [&output, &session];
+        let held = proposed(
+            &store,
+            exported("total", Some("(i32, i32) -> (i32)")),
+            &given,
+        )?;
+        assert!(held.starts_with("held "), "{held}");
+        let wrong = proposed(&store, exported("total", Some("(i32) -> (i32)")), &given)?;
+        assert!(
+            wrong.ends_with(
+                ": the module exports `total`, a func `(i32, i32) -> (i32)`, not `(i32) -> (i32)`"
+            ),
+            "{wrong}"
+        );
+        let missing = proposed(&store, exported("subtotal", None), &given)?;
+        assert!(
+            missing.ends_with(": the module exports no `subtotal`; nearest: `total`, a func `(i32, i32) -> (i32)`; `tax_rate`, a global `f32`; `discount`, a func `(f64) -> (f64)`"),
+            "{missing}"
+        );
+        let listed = crate::tools::ask(&store, About::Evidence, None, Some(session.as_str()), None);
+        let row = format!(
+            "module {}  283 bytes  https://shop.example/pricing.wasm  facts {}; no text yet",
+            &module.as_str()[..12],
+            &output.as_str()[..12]
+        );
+        let listed = listed.map_err(|r| r.to_string())?;
+        assert!(listed.contains(&row), "{listed}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wasm_decompile_lays_the_module_out_once_as_readable_text() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, session, module) = with_priced(dir.path())?;
+        let inputs = BTreeSet::from([module.clone()]);
+        let program = std::env::var_os(WASM_DECOMPILE.env);
+        let ran = derive_with(Arc::clone(&store), &WASM_DECOMPILE, program, inputs.clone());
+        let output = ran.await.map_err(|r| r.to_string())?;
+        let tree = tree_of(&store, &output)?;
+        assert_eq!(
+            (tree.format(), tree.split(), tree.script()),
+            ("webassembly", Split::Structural, &module)
+        );
+        let name = format!("{module}.dcmp");
+        let whole = 0..u64::try_from(PRICING.len())?;
+        let ranges: Vec<(&str, &[std::ops::Range<u64>])> = (tree.modules().iter())
+            .map(|(path, m)| (path.as_str(), &m.ranges[..]))
+            .collect();
+        assert_eq!(ranges, [(&*name, std::slice::from_ref(&whole))]);
+        let reply = crate::tools::made(&store, &output).map_err(|r| r.to_string())?;
+        let laid = ledger_os::absolute(&store.sources_dir().join(output.as_str()))?;
+        let files = files_in(&laid)?;
+        let text = String::from_utf8(files.get(&name).ok_or("not laid out")?.clone())?;
+        for line in [
+            "import function now():double;",
+            "export function total(a:int, b:int):int {",
+            "global tax:float = 0.2f;",
+        ] {
+            assert!(text.contains(line), "{line} is not in\n{text}");
+        }
+        let expected = format!(
+            "\n1 modules, read as webassembly and split structurally\nfiles in {}\nlargest: {name} {} bytes",
+            laid.display(),
+            text.len()
+        );
+        assert!(reply.ends_with(&expected), "{reply}\nexpected{expected}");
+        // A run is made once; the text is no JavaScript, so no code search is offered.
+        let nowhere = Some("/no/such/program".into());
+        let again = derive_with(Arc::clone(&store), &WASM_DECOMPILE, nowhere, inputs).await;
+        assert_eq!(again.map_err(|r| r.to_string())?, output);
+        let playbooks = crate::tools::ask(&store, About::Playbooks, None, None, None);
+        let playbooks = playbooks.map_err(|r| r.to_string())?;
+        assert!(!playbooks.contains("api-in-code"), "{playbooks}");
+        // Nor is a request's call placed in it, or two versions of a script compared by it:
+        // those read the trees recovered from scripts.
+        let ledger = &store.snapshot().ledger;
+        let javascript = crate::tools::recovered(ledger);
+        assert!(
+            !javascript.values().any(|tree| **tree == output),
+            "{javascript:?}"
+        );
+        let listed = crate::tools::ask(&store, About::Evidence, None, Some(session.as_str()), None);
+        let listed = listed.map_err(|r| r.to_string())?;
+        let text = format!("no facts yet; text {}", &output.as_str()[..12]);
+        assert!(listed.contains(&text), "{listed}");
+        Ok(())
+    }
+
+    /// A module of `count` empty functions that each take `params` numbers, written
+    /// out in the binary format: a module too large to write as text in a test.
+    fn functions(count: u32, params: u8) -> Vec<u8> {
+        let leb = |mut n: u32| {
+            let mut out = Vec::new();
+            loop {
+                let byte = u8::try_from(n & 0x7f).unwrap_or_default();
+                n >>= 7;
+                if n == 0 {
+                    out.push(byte);
+                    return out;
+                }
+                out.push(byte | 0x80);
+            }
+        };
+        let section = |id: u8, body: Vec<u8>| {
+            let size = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            [vec![id], leb(size), body].concat()
+        };
+        let many = usize::try_from(count).unwrap_or_default();
+        let signature = [vec![0x60, params], vec![0x7f; params.into()], vec![0]].concat();
+        let types = section(1, [leb(1), signature].concat());
+        let declared = section(3, [leb(count), vec![0; many]].concat());
+        let code = section(10, [leb(count), [2, 0, 0x0b].repeat(many)].concat());
+        [b"\0asm\x01\0\0\0".to_vec(), types, declared, code].concat()
+    }
+
+    #[tokio::test]
+    async fn a_truncated_or_oversized_module_is_refused_and_nothing_is_recorded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (store, _, _) = with_priced(dir.path())?;
+        let mut refused = Vec::new();
+        let truncated = store.add_evidence(EvidenceKind::Artifact, &PRICING[..100])?;
+        // Past what wasm-tools itself reads: a million functions.
+        let over_its_limit =
+            store.add_evidence(EvidenceKind::Artifact, &functions(1_000_001, 0))?;
+        // A module of 2.4 MB whose 600,000 functions of 30 parameters print 96 MB.
+        let over_ours = store.add_evidence(EvidenceKind::Artifact, &functions(600_000, 30))?;
+        let seq = store.snapshot().seq;
+        let runs = [
+            (&WASM_TOOLS, &truncated),
+            (&WASM_DECOMPILE, &truncated),
+            (&WASM_TOOLS, &over_its_limit),
+            (&WASM_TOOLS, &over_ours),
+        ];
+        for (adapter, module) in runs {
+            let program = std::env::var_os(adapter.env);
+            let ran = derive_with(
+                Arc::clone(&store),
+                adapter,
+                program,
+                [module.clone()].into(),
+            );
+            refused.push(ran.await.map_or_else(
+                |r| format!("{} {}: {}", r.subject, r.code, r.message),
+                |ok| format!("NOT REFUSED: {ok}"),
+            ));
+        }
+        assert_eq!(
+            refused,
+            [
+                "wasm-tools tool_failed: It ended with exit status: 1.",
+                "wasm-decompile tool_failed: It ended with exit status: 1.",
+                "wasm-tools tool_failed: It ended with exit status: 1.",
+                "wasm-tools tool_over_output: It printed more than 64 MiB and was stopped.",
+            ]
+        );
+        assert_eq!(store.snapshot().seq, seq, "a refused run was recorded");
         Ok(())
     }
 

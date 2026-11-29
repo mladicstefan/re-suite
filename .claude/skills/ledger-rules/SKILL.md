@@ -186,6 +186,14 @@ Every new `ClaimKind` variant needs all four, in the same change:
   `MAX_WRITTEN`. What the adapter keeps is stored as `artifact` evidence, one piece
   per file, then the one record that names them; `Event::Derived` names the record.
   Kinds are checked before the first write, so a refused run records nothing.
+- A WebAssembly module is read, never run: `wasm-tools print --skeleton` gives
+  its `module_facts` (`ModuleFacts::from_skeleton` reads the text format, which
+  quotes every name), and `wasm-decompile`'s text is the one module of a
+  `source_tree`. Do not read the facts from `wasm-objdump`: it prints names as
+  they are, so a name can forge a line. Code search (playbook 4), placing a
+  request's call (`sent_from`, `ask about=trace`) and comparing two sessions read
+  only the trees Wakaru made (`tools::recovered`): a call in JavaScript is never
+  placed in a module's text.
 - `<ledger>.sources/<tree id>/` holds a `source_tree`'s modules as files for agents
   to read with their own tools. It is a copy of evidence, owner-only, written whole
   once (`ledger_os::write_tree_once`) and laid out again from the evidence when it

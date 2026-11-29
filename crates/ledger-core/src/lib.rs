@@ -15,6 +15,8 @@ pub use code_facts::CodeFacts;
 pub mod flow;
 pub mod format;
 pub use format::Format;
+pub mod module_facts;
+pub use module_facts::ModuleFacts;
 pub mod session;
 pub use session::Session;
 pub mod source_tree;
@@ -834,6 +836,62 @@ fn is_graphql_name(text: &str) -> bool {
         && text.bytes().all(word)
 }
 
+/// A WebAssembly module imports or exports a thing of this name.
+// Checked on `module_facts` with the session that loaded the module; the doc comment
+// above is the tool schema's description, so it stays one sentence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModuleInterface {
+    /// The module's address, as the session has it, without its query string.
+    pub module: String,
+    pub direction: module_facts::Way,
+    /// For an import, the first of its two names, such as `env`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    pub name: String,
+    pub item: module_facts::Item,
+    /// As the facts write it, such as `(i32, i32) -> (i32)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+impl ModuleInterface {
+    /// Plain sentence shown to the human.
+    fn sentence(&self) -> String {
+        let signature = (self.signature.as_ref()).map_or_else(String::new, |s| format!(" `{s}`"));
+        let (name, item) = (&self.name, self.item.keyword());
+        let does = match (&self.direction, &self.from) {
+            (module_facts::Way::Import, Some(from)) => format!(
+                "imports `{name}` from `{from}`, a {item}{signature} that the page loading it must supply"
+            ),
+            _ => format!("exports `{name}`, a {item}{signature}"),
+        };
+        format!(
+            "The WebAssembly module at `{}` {does} (as wasm-tools reads the module's bytes).",
+            self.module
+        )
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        if !is_script_address(&self.module) {
+            return Err(String::from(
+                "a module_interface claim needs the module's address as the session has it, without its query string",
+            ));
+        }
+        if (self.direction == module_facts::Way::Import) != self.from.is_some() {
+            return Err(String::from(
+                "a module_interface claim names `from` for an import, and only for an import",
+            ));
+        }
+        if (self.signature.as_deref()).is_some_and(|s| module_facts::canonical(s).is_empty()) {
+            return Err(String::from(
+                "a module_interface claim's signature, if given, is not empty",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -856,6 +914,7 @@ pub enum ClaimKind {
     SentFrom(SentFrom),
     FlowsFrom(FlowsFrom),
     GraphqlOperation(GraphqlOperation),
+    ModuleInterface(ModuleInterface),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -899,6 +958,7 @@ impl Claim {
             ClaimKind::SentFrom(c) => c.endpoint.as_str(),
             ClaimKind::FlowsFrom(f) => f.endpoint.as_str(),
             ClaimKind::GraphqlOperation(g) => g.endpoint.as_str(),
+            ClaimKind::ModuleInterface(m) => m.module.as_str(),
         }
     }
 
@@ -928,6 +988,8 @@ impl Claim {
                 "endpoint",
                 "place",
                 "operation",
+                "from",
+                "name",
             ]
             .map(|part| kind.get(part).cloned())
         };
@@ -962,6 +1024,7 @@ impl Claim {
             ClaimKind::SentFrom(c) => c.sentence(),
             ClaimKind::FlowsFrom(c) => c.sentence(),
             ClaimKind::GraphqlOperation(c) => c.sentence(),
+            ClaimKind::ModuleInterface(c) => c.sentence(),
         }
     }
 }
@@ -1415,6 +1478,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::SentFrom(c) => c.admissible(),
         ClaimKind::FlowsFrom(c) => c.admissible(),
         ClaimKind::GraphqlOperation(c) => c.admissible(),
+        ClaimKind::ModuleInterface(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -1453,6 +1517,9 @@ pub enum EvidenceKind {
     CodeFacts,
     /// One WebSocket of a session and its messages, as [`session::Socket`].
     Socket,
+    /// What a tool read in one WebAssembly module: its imports, exports, memories and
+    /// custom sections, as [`ModuleFacts`].
+    ModuleFacts,
 }
 
 /// One function an analysis tool recovered.
@@ -3913,6 +3980,67 @@ mod tests {
         assert_eq!(
             weaker.map(|r| r.weaker),
             Some(vec!["/version dropped".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_module_interface_claim_names_a_module_and_one_import_or_export() {
+        let pricing = "https://shop.example/pricing.wasm";
+        let claim = |module: &str, from: Option<&str>, name: &str, signature: Option<&str>| {
+            let direction = if from.is_some() {
+                module_facts::Way::Import
+            } else {
+                module_facts::Way::Export
+            };
+            Claim {
+                kind: ClaimKind::ModuleInterface(ModuleInterface {
+                    module: module.into(),
+                    direction,
+                    from: from.map(str::to_owned),
+                    name: name.into(),
+                    item: module_facts::Item::Func,
+                    signature: signature.map(str::to_owned),
+                }),
+                premises: BTreeSet::new(),
+            }
+        };
+        let total = claim(pricing, None, "total", Some("(i32, i32) -> (i32)"));
+        let now = claim(pricing, Some("env"), "now", None);
+        insta::assert_snapshot!(
+            "module_interface",
+            format!("{}\n{}", total.sentence(), now.sentence())
+        );
+        assert!(admit(total.clone()).is_ok());
+        assert!(admit(now.clone()).is_ok());
+        let mut no_from = now.clone();
+        if let ClaimKind::ModuleInterface(m) = &mut no_from.kind {
+            m.from = None;
+        }
+        let refused = [
+            claim("", None, "total", None),
+            claim(&format!("{pricing}?v=2"), None, "total", None),
+            claim("pricing wasm", None, "total", None),
+            claim(pricing, None, "total", Some(" ")),
+            no_from,
+            {
+                let mut from_on_export = total.clone();
+                if let ClaimKind::ModuleInterface(m) = &mut from_on_export.kind {
+                    m.from = Some("env".into());
+                }
+                from_on_export
+            },
+        ];
+        for claim in refused {
+            assert!(admit(claim.clone()).is_err(), "{claim:?}");
+        }
+        // A wrong signature for the same export is a revision; another export is not.
+        let wrong = claim(pricing, None, "total", Some("(i32) -> (i32)"));
+        assert!(total.revision_of(&wrong).is_some());
+        let discount = claim(pricing, None, "discount", None);
+        assert_eq!(discount.revision_of(&wrong), None);
+        assert_eq!(
+            claim(pricing, Some("env"), "total", None).revision_of(&wrong),
+            None
         );
     }
 

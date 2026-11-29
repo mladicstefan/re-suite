@@ -14,14 +14,15 @@ use graphql_parser::query;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
 use ledger_core::flow::{self, MIN_VALUE};
+use ledger_core::module_facts::{self, Way, canonical};
 use ledger_core::session::{Direction, Frame, Message, Place, Sent, Socket};
 use ledger_core::traffic::{self, Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, FlowsFrom, Function, FunctionRef, HttpExchange,
-    HttpRequest, MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, OperationType,
-    RequestSignature, ResponseSchema, SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart,
-    SourceTree, TechnologyFacts, Verdict, media_type,
+    HttpRequest, MemoryLayout, MessageSchema, Mismatch, ModuleFacts, ModuleInterface,
+    NamesEndpoint, OperationType, RequestSignature, ResponseSchema, SentFrom, Session,
+    SigAlgorithm, SigEncoding, SignedPart, SourceTree, TechnologyFacts, Verdict, media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -1871,9 +1872,163 @@ fn root_fields<'d>(
     Ok(fields)
 }
 
+/// Checks a `module_interface` claim on what a tool read in a WebAssembly module.
+pub struct ModuleInterfaceChecker {
+    /// The modules the sessions given with the facts compiled from the claim's
+    /// address, by their bytes.
+    pub loaded: BTreeSet<EvidenceId>,
+}
+
+/// One import or export as the facts hold it.
+struct Entry<'f> {
+    from: Option<&'f str>,
+    name: &'f str,
+    item: module_facts::Item,
+    signature: &'f str,
+}
+
+impl Entry<'_> {
+    fn shown(&self) -> String {
+        let named = match self.from {
+            Some(from) => format!("`{}` from `{from}`", self.name),
+            None => format!("`{}`", self.name),
+        };
+        format!("{named}, a {} `{}`", self.item.keyword(), self.signature)
+    }
+}
+
+fn entries(facts: &ModuleFacts, direction: Way) -> Vec<Entry<'_>> {
+    match direction {
+        Way::Import => (facts.imports.iter())
+            .map(|i| Entry {
+                from: Some(&i.module),
+                name: &i.name,
+                item: i.item,
+                signature: &i.signature,
+            })
+            .collect(),
+        Way::Export => (facts.exports.iter())
+            .map(|e| Entry {
+                from: None,
+                name: &e.name,
+                item: e.item,
+                signature: &e.signature,
+            })
+            .collect(),
+    }
+}
+
+/// Whether the module the facts were read from has what the claim names; if not, what
+/// it has instead, nearest first.
+fn interface(claim: &ModuleInterface, facts: &ModuleFacts) -> Result<(), String> {
+    let all = entries(facts, claim.direction);
+    let way = match claim.direction {
+        Way::Import => "imports",
+        Way::Export => "exports",
+    };
+    let named: Vec<&Entry<'_>> = (all.iter())
+        .filter(|e| e.name == claim.name && e.from == claim.from.as_deref())
+        .collect();
+    let fits = |e: &Entry<'_>| {
+        e.item == claim.item
+            && (claim.signature.as_deref()).is_none_or(|s| canonical(s) == canonical(e.signature))
+    };
+    if named.iter().any(|e| fits(e)) {
+        return Ok(());
+    }
+    if let Some(found) = named.first() {
+        let not = match &claim.signature {
+            Some(signature) if found.item == claim.item => format!("`{signature}`"),
+            _ => format!("a {}", claim.item.keyword()),
+        };
+        return Err(format!("the module {way} {}, not {not}", found.shown()));
+    }
+    // The nearest share the claim's name but for case, hold it or are held in it,
+    // then start as it does, then are as long.
+    let lower = |text: &str| text.to_lowercase();
+    let claimed = lower(&claim.name);
+    let mut near: Vec<&Entry<'_>> = all.iter().collect();
+    near.sort_by_cached_key(|e| {
+        let name = lower(e.name);
+        let same = name == claimed;
+        let held = name.contains(&claimed) || claimed.contains(&name);
+        let prefix = (name.chars().zip(claimed.chars()))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let apart = name.len().abs_diff(claimed.len());
+        (std::cmp::Reverse((same, held, prefix)), apart)
+    });
+    let nearest: Vec<String> = near.iter().take(NEAREST).map(|e| e.shown()).collect();
+    let nearest = match nearest.as_slice() {
+        [] => format!("it {way} nothing"),
+        nearest => format!("nearest: {}", nearest.join("; ")),
+    };
+    let from = (claim.from.as_deref()).map_or_else(String::new, |f| format!(" from `{f}`"));
+    Err(format!(
+        "the module {way} no `{}`{from}; {nearest}",
+        claim.name
+    ))
+}
+
+impl Checker<'_> for ModuleInterfaceChecker {
+    const ID: &'static str = "module_interface";
+    const VERSION: u32 = 1;
+    type Claim = ModuleInterface;
+    type Evidence = ModuleFacts;
+
+    fn check(
+        &self,
+        claim: &Self::Claim,
+        evidence: &[Item<ModuleFacts>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        // Facts of another module, or of one no session says was at this address, are not about the claim.
+        if let Some(other) = evidence
+            .iter()
+            .find(|it| !self.loaded.contains(&it.data.module))
+        {
+            return Err(CheckError::NotApplicable(
+                other.id.clone(),
+                format!(
+                    "facts of a module that no session given with them loaded from `{}`",
+                    claim.module
+                ),
+            ));
+        }
+        Ok(replay(evidence, deadline, |facts| interface(claim, facts)))
+    }
+}
+
+/// Checks a `module_interface` claim on the module facts given with it, against the
+/// modules the sessions given with them compiled from the claim's address.
+fn check_module_interface(
+    id: &ClaimId,
+    claim: &ModuleInterface,
+    evidence: &[Raw<'_>],
+    limit: Duration,
+) -> Result<Verdict, CheckError> {
+    let (sessions, facts): (Vec<Raw<'_>>, Vec<Raw<'_>>) =
+        (evidence.iter().cloned()).partition(|(_, kind, _)| *kind == EvidenceKind::Session);
+    let mut loaded = BTreeSet::new();
+    for (session, _, bytes) in &sessions {
+        let record =
+            Session::read(bytes).map_err(|why| CheckError::Malformed(session.clone(), why))?;
+        let at = |address: &str| address.split(['?', '#']).next() == Some(claim.module.as_str());
+        let modules = record.modules().iter().filter(|m| at(m.address.as_str()));
+        loaded.extend(modules.map(|m| m.bytes.clone()));
+    }
+    let facts = decode(
+        EvidenceKind::ModuleFacts,
+        ModuleFacts::MAX,
+        &facts,
+        ModuleFacts::read,
+    );
+    run(&ModuleInterfaceChecker { loaded }, id, claim, facts, limit)
+}
+
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 19] = [
+pub const CHECKERS: [(&str, u32); 20] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1896,6 +2051,7 @@ pub const CHECKERS: [(&str, u32); 19] = [
         GraphqlOperationChecker::ID,
         GraphqlOperationChecker::VERSION,
     ),
+    (ModuleInterfaceChecker::ID, ModuleInterfaceChecker::VERSION),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1908,6 +2064,9 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::UsesTechnology(_) => (TechnologyChecker::ID, TechnologyChecker::VERSION),
         ClaimKind::NamesEndpoint(_) => (NamesEndpointChecker::ID, NamesEndpointChecker::VERSION),
         ClaimKind::SentFrom(_) => (SentFromChecker::ID, SentFromChecker::VERSION),
+        ClaimKind::ModuleInterface(_) => {
+            (ModuleInterfaceChecker::ID, ModuleInterfaceChecker::VERSION)
+        }
         ClaimKind::ResponseHeader(_) => (ResponseHeaderChecker::ID, ResponseHeaderChecker::VERSION),
         ClaimKind::StringTable(_) => (StringTableChecker::ID, StringTableChecker::VERSION),
         ClaimKind::TaggedRecords(_) => (TaggedRecordsChecker::ID, TaggedRecordsChecker::VERSION),
@@ -2024,7 +2183,8 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope<'_>)> {
         | ClaimKind::UsesTechnology(_)
         | ClaimKind::NamesEndpoint(_)
         | ClaimKind::MessageSchema(_)
-        | ClaimKind::FlowsFrom(_) => None,
+        | ClaimKind::FlowsFrom(_)
+        | ClaimKind::ModuleInterface(_) => None,
     }
 }
 
@@ -2651,6 +2811,7 @@ pub fn check_claim(
             );
             run(&NamesEndpointChecker { loaded }, id, c, facts, limit)
         }
+        ClaimKind::ModuleInterface(c) => check_module_interface(id, c, evidence, limit),
         ClaimKind::SentFrom(c) => {
             let given = Given::read(evidence)?;
             let requests = given.requests(&captures_of(evidence, claim)?);
@@ -4367,6 +4528,135 @@ mod tests {
             ),
             Err(CheckError::WrongEvidence(EvidenceKind::HttpExchange))
         ));
+        Ok(())
+    }
+
+    /// Facts of the tests' pricing module as wasm-tools reads it, with one more export
+    /// whose name differs from `total` only by case.
+    fn pricing_facts() -> ModuleFacts {
+        use module_facts::{Export, Import, Item};
+        let import = |name: &str, item, signature: &str| Import {
+            module: "env".into(),
+            name: name.into(),
+            item,
+            signature: signature.into(),
+        };
+        let export = |name: &str, item, signature: &str| Export {
+            name: name.into(),
+            item,
+            signature: signature.into(),
+        };
+        ModuleFacts {
+            tool: ledger_core::ToolRef {
+                id: "wasm-tools".into(),
+                version: "1.263.0".into(),
+            },
+            module: EvidenceId::of(b"pricing"),
+            imports: vec![
+                import("now", Item::Func, "() -> (f64)"),
+                import("log", Item::Func, "(i32, i32) -> ()"),
+                import("memory", Item::Memory, "1"),
+            ],
+            exports: vec![
+                export("tax_rate", Item::Global, "f32"),
+                export("total", Item::Func, "(i32, i32) -> (i32)"),
+                export("Totals", Item::Func, "() -> ()"),
+                export("discount", Item::Func, "(f64) -> (f64)"),
+            ],
+            memories: vec!["1".into()],
+            custom: BTreeSet::from(["name".into()]),
+        }
+    }
+
+    #[test]
+    fn a_module_interface_claim_holds_on_what_the_tool_read_in_the_module_at_its_address()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use module_facts::Item;
+        let at = "https://shop.example/pricing.wasm";
+        let capture = |bytes: &[u8]| {
+            use base64::engine::general_purpose::STANDARD;
+            let lines = [
+                serde_json::json!({"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}),
+                serde_json::json!({"module": {"address": format!("{at}?v=2"), "bytes": STANDARD.encode(bytes)}}),
+            ];
+            Session::from_capture(lines.map(|l| l.to_string()).join("\n").as_bytes())
+        };
+        let (session, other) = (capture(b"pricing")?.record, capture(b"other")?.record);
+        let stored = serde_json::to_vec(&pricing_facts())?;
+        let check = |claim: ModuleInterface, sessions: &[&[u8]]| {
+            let mut evidence = vec![(
+                EvidenceId::of(&stored),
+                EvidenceKind::ModuleFacts,
+                &stored[..],
+            )];
+            let sessions = sessions
+                .iter()
+                .map(|s| (EvidenceId::of(s), EvidenceKind::Session, *s));
+            evidence.extend(sessions);
+            let claim = ClaimKind::ModuleInterface(claim);
+            match check_claim(
+                &ClaimId::of(b"c"),
+                &claim,
+                &evidence,
+                Duration::from_secs(5),
+            ) {
+                Ok(Verdict::Held { .. }) => String::from("held"),
+                Ok(Verdict::Refuted { counterexample }) => counterexample.detail,
+                Ok(Verdict::Inconclusive { reason }) => format!("inconclusive: {reason}"),
+                Err(e @ CheckError::NotApplicable(..)) => format!("not applicable: {e}"),
+                Err(e) => format!("error: {e}"),
+            }
+        };
+        let claim =
+            |from: Option<&str>, name: &str, item, signature: Option<&str>| ModuleInterface {
+                module: at.into(),
+                direction: if from.is_some() {
+                    Way::Import
+                } else {
+                    Way::Export
+                },
+                from: from.map(Into::into),
+                name: name.into(),
+                item,
+                signature: signature.map(Into::into),
+            };
+        let given = [&session[..]];
+        for held in [
+            claim(None, "total", Item::Func, Some("(i32, i32) -> (i32)")),
+            claim(None, "total", Item::Func, Some("(i32,i32)->(i32)")),
+            claim(None, "total", Item::Func, None),
+            claim(None, "tax_rate", Item::Global, Some("f32")),
+            claim(Some("env"), "now", Item::Func, Some("() -> (f64)")),
+            claim(Some("env"), "memory", Item::Memory, None),
+        ] {
+            assert_eq!(check(held.clone(), &given), "held", "{held:?}");
+        }
+        let refuted = [
+            claim(None, "totl", Item::Func, None),
+            claim(None, "total", Item::Func, Some("(i32) -> (i32)")),
+            claim(None, "total", Item::Global, None),
+            claim(Some("env"), "fetch", Item::Func, None),
+            claim(Some("js"), "now", Item::Func, None),
+            claim(None, "now", Item::Func, None),
+        ]
+        .map(|c| check(c, &given));
+        assert_eq!(
+            refuted,
+            [
+                "the module exports no `totl`; nearest: `total`, a func `(i32, i32) -> (i32)`; `Totals`, a func `() -> ()`; `tax_rate`, a global `f32`",
+                "the module exports `total`, a func `(i32, i32) -> (i32)`, not `(i32) -> (i32)`",
+                "the module exports `total`, a func `(i32, i32) -> (i32)`, not a global",
+                "the module imports no `fetch` from `env`; nearest: `memory` from `env`, a memory `1`; `now` from `env`, a func `() -> (f64)`; `log` from `env`, a func `(i32, i32) -> ()`",
+                "the module imports no `now` from `js`; nearest: `now` from `env`, a func `() -> (f64)`; `log` from `env`, a func `(i32, i32) -> ()`; `memory` from `env`, a memory `1`",
+                "the module exports no `now`; nearest: `total`, a func `(i32, i32) -> (i32)`; `Totals`, a func `() -> ()`; `tax_rate`, a global `f32`",
+            ]
+        );
+        // Facts of another module than the one the session loaded from the address, or
+        // with no session to say which module was there, are not about the claim.
+        let total = || claim(None, "total", Item::Func, None);
+        assert!(check(total(), &[&other[..]]).starts_with("not applicable: "));
+        assert!(check(total(), &[]).starts_with("not applicable: "));
+        assert_eq!(check(total(), &[&other[..], &session[..]]), "held");
         Ok(())
     }
 

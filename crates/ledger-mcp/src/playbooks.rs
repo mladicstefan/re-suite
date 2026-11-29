@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use ledger_core::{EvidenceId, EvidenceKind, HttpExchange, Ledger};
 use ledger_store::Store;
 
-use crate::runner::{AST_GREP, FINGERPRINT};
+use crate::runner::{AST_GREP, FINGERPRINT, WAKARU};
 use crate::tools::{Rejection, coverage, readable_exchange, recovered, reject, session};
 
 struct Playbook {
@@ -113,28 +113,35 @@ fn holds_an_unread_session(_: &Store, ledger: &Ledger) -> bool {
     )
 }
 
+/// A tree of JavaScript, which Wakaru recovers: the rules search no other language.
 fn holds_an_unsearched_tree(_: &Store, ledger: &Ledger) -> bool {
-    holds_unread(
-        ledger,
-        EvidenceKind::SourceTree,
-        AST_GREP.id,
-        EvidenceKind::CodeFacts,
-    )
+    let searched = read_by(ledger, AST_GREP.id, EvidenceKind::CodeFacts);
+    let mut trees = ledger.evidence_of(EvidenceKind::SourceTree).filter(|tree| {
+        ledger
+            .derivation_of(tree)
+            .is_some_and(|(tool, _)| tool.id == WAKARU.id)
+    });
+    trees.any(|tree| !searched.contains(tree))
 }
 
 /// Whether the ledger holds evidence of kind `read` that the tool `by` has not made
 /// evidence of kind `made` from.
 fn holds_unread(ledger: &Ledger, read: EvidenceKind, by: &str, made: EvidenceKind) -> bool {
+    let inputs = read_by(ledger, by, made);
+    ledger.evidence_of(read).any(|e| !inputs.contains(e))
+}
+
+/// The evidence the tool `by` has made evidence of kind `made` from.
+fn read_by<'l>(ledger: &'l Ledger, by: &str, made: EvidenceKind) -> BTreeSet<&'l EvidenceId> {
     let ran = |output| {
         ledger
             .derivation_of(output)
             .filter(|(tool, _)| tool.id == by)
     };
-    let inputs: BTreeSet<&EvidenceId> = (ledger.evidence_of(made))
+    (ledger.evidence_of(made))
         .filter_map(ran)
         .flat_map(|(_, inputs)| inputs)
-        .collect();
-    ledger.evidence_of(read).any(|e| !inputs.contains(e))
+        .collect()
 }
 
 /// An index that does not read counts too: asking for the uncovered endpoints says why.

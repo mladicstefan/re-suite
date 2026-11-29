@@ -109,6 +109,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::CallEdge(c) => &c.binary,
         ClaimKind::UsesTechnology(c) => &c.host,
         ClaimKind::NamesEndpoint(c) => &c.script,
+        ClaimKind::ModuleInterface(c) => &c.module,
         ClaimKind::RequestSignature(c) => &c.endpoint,
         ClaimKind::RequestHeader(c) => &c.endpoint,
         ClaimKind::RequestBodySchema(c) => &c.endpoint,

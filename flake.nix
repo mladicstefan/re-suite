@@ -115,6 +115,8 @@
           LEDGER_TOOL_MITMPROXY = "${pkgs.mitmproxy}/bin/mitmdump";
           LEDGER_TOOL_WAKARU = "${wakaru}/bin/wakaru";
           LEDGER_TOOL_AST_GREP = "${pkgs.ast-grep}/bin/ast-grep";
+          LEDGER_TOOL_WASM_TOOLS = "${pkgs.wasm-tools}/bin/wasm-tools";
+          LEDGER_TOOL_WASM_DECOMPILE = "${pkgs.wabt}/bin/wasm-decompile";
           # No adapter yet; ledger-os's tests start each one confined and ask its version.
           LEDGER_TOOL_WEBCRACK = "${jsTools}/bin/webcrack";
           LEDGER_TOOL_RETIRE = "${jsTools}/bin/retire";
