@@ -152,7 +152,7 @@ fn verdict(
         }),
         premises: BTreeSet::new(),
     };
-    let reply = tools::propose_on_all(store, claim).map_err(|r| r.to_string())?;
+    let reply = tools::propose_on_all(store, claim, &[]).map_err(|r| r.to_string())?;
     let ledger = &store.snapshot().ledger;
     let short = reply
         .lines()

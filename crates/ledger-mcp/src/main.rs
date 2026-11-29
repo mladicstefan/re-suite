@@ -29,7 +29,8 @@ struct ProposeArgs {
     #[serde(default)]
     evidence: Vec<String>,
     /// For a web claim: replay it against every capture in the ledger that it is
-    /// about, instead of listing them in `evidence`.
+    /// about, instead of listing them in `evidence`. When no capture is about the
+    /// claim, as for one read from a tool's facts, `evidence` is used.
     #[serde(default)]
     all_captures: bool,
 }
@@ -123,7 +124,7 @@ impl LedgerServer {
     ) -> Result<String, ErrorData> {
         self.blocking("propose", move |store| {
             if args.all_captures {
-                tools::propose_on_all(store, args.claim)
+                tools::propose_on_all(store, args.claim, &args.evidence)
             } else {
                 tools::propose(store, args.claim, &args.evidence)
             }

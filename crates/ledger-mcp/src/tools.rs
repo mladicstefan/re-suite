@@ -512,9 +512,12 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 /// capture of another status cannot get in by mistake. For claims about snapshots,
 /// which are not indexed by what they show, it files the claim unchecked.
 ///
+/// When no capture is about the claim, it is replayed on the evidence `named`: a claim
+/// read from a tool's facts names no endpoint, or one no capture shows.
+///
 /// # Errors
 /// As [`propose`].
-pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> {
+pub fn propose_on_all(store: &Store, claim: Claim, named: &[String]) -> Result<String, Rejection> {
     let mut about = Vec::new();
     // The operation of a GraphQL claim, and how many captures name it with no document.
     let operation = match &claim.kind {
@@ -552,6 +555,9 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         }
     }
     let found = about.len();
+    if found == 0 && !named.is_empty() {
+        return propose(store, claim, named);
+    }
     match &claim.kind {
         ClaimKind::SentFrom(sent) => {
             about = sent_from_evidence(store, &store.snapshot().ledger, sent, about);
@@ -3259,7 +3265,7 @@ mod tests {
         };
         say(
             "propose on all captures: 200 responses of the crate endpoint",
-            propose_on_all(&store, found.clone()),
+            propose_on_all(&store, found.clone(), &[]),
         );
         let mut elsewhere = found;
         if let ClaimKind::ResponseSchema(schema) = &mut elsewhere.kind {
@@ -3267,7 +3273,7 @@ mod tests {
         }
         say(
             "propose on all captures: an endpoint nothing was captured for",
-            propose_on_all(&store, elsewhere),
+            propose_on_all(&store, elsewhere, &[]),
         );
         say(
             "ask about=evidence, an endpoint nothing was captured for",
@@ -3366,14 +3372,14 @@ mod tests {
             }),
             premises: BTreeSet::new(),
         };
-        let true_one = propose_on_all(&store, claim(ledger_core::OperationType::Query))
+        let true_one = propose_on_all(&store, claim(ledger_core::OperationType::Query), &[])
             .map_err(|r| r.to_string())?;
         assert_eq!(held_on(&store, &true_one), Some(1), "{true_one}");
         assert!(
             true_one.contains("1 capture that names `GetCart` carries no document, as a persisted query does, so it is not about this claim"),
             "{true_one}"
         );
-        let wrong = propose_on_all(&store, claim(ledger_core::OperationType::Mutation))
+        let wrong = propose_on_all(&store, claim(ledger_core::OperationType::Mutation), &[])
             .map_err(|r| r.to_string())?;
         assert!(
             wrong.contains("refuted by") && wrong.contains("`GetCart` is a query"),
@@ -3393,7 +3399,7 @@ mod tests {
                 kind,
                 premises: BTreeSet::new(),
             };
-            propose_on_all(&store, claim).map_err(|r| r.to_string())
+            propose_on_all(&store, claim, &[]).map_err(|r| r.to_string())
         };
         let statuses = |endpoint: &str| {
             ClaimKind::StatusSet(ledger_core::StatusSet {
@@ -3458,7 +3464,7 @@ mod tests {
         let me = "GET api.shop.example/v1/me";
         let held = say(
             "the token flows",
-            propose_on_all(&store, flows(me, "body:/token")),
+            propose_on_all(&store, flows(me, "body:/token"), &[]),
         );
         assert_eq!(held_on(&store, &held), Some(1), "{held}");
         let id = find_claim(&store.snapshot().ledger, id_in(&held)).map_err(|r| r.to_string())?;
@@ -3472,21 +3478,25 @@ mod tests {
         say("explain it", explain(&store, id_in(&held)));
         let wrong = say(
             "another value of the login",
-            propose_on_all(&store, flows(me, "body:/user")),
+            propose_on_all(&store, flows(me, "body:/user"), &[]),
         );
         assert!(wrong.contains("refuted by"), "{wrong}");
         say(
             "a value the login never gave",
-            propose_on_all(&store, flows(me, "body:/name")),
+            propose_on_all(&store, flows(me, "body:/name"), &[]),
         );
         say(
             "no request is about the endpoint",
-            propose_on_all(&store, flows("GET api.shop.example/v1/cart", "body:/token")),
+            propose_on_all(
+                &store,
+                flows("GET api.shop.example/v1/cart", "body:/token"),
+                &[],
+            ),
         );
         let nowhere = flow("GET /v1/cart", "POST /v1/logout", "body:/token");
         say(
             "no capture is about either endpoint",
-            propose_on_all(&store, nowhere),
+            propose_on_all(&store, nowhere, &[]),
         );
         insta::assert_snapshot!("flows_from", log);
         for value in ["s3cret", "hunter2", "ann-0"] {
@@ -3643,7 +3653,7 @@ mod tests {
             }),
             premises: BTreeSet::new(),
         };
-        let filed = |claim| propose_on_all(&store, claim).map_err(|r| r.to_string());
+        let filed = |claim| propose_on_all(&store, claim, &[]).map_err(|r| r.to_string());
         let (me, any) = (
             "GET api.shop.example/v1/me",
             "POST api.shop.example/v1/{action}",
@@ -3747,6 +3757,7 @@ mod tests {
             propose_on_all(
                 &store,
                 statuses("GET shop.example/{page} type=text/html", &[200]),
+                &[],
             ),
         );
         say(
@@ -3754,6 +3765,7 @@ mod tests {
             propose_on_all(
                 &store,
                 statuses("GET api.shop.example/v1/users/{id}", &[200]),
+                &[],
             ),
         );
         say(
@@ -3813,7 +3825,7 @@ mod tests {
             }),
             premises: BTreeSet::new(),
         };
-        let filed = |claim| propose_on_all(&store, claim).map_err(|r| r.to_string());
+        let filed = |claim| propose_on_all(&store, claim, &[]).map_err(|r| r.to_string());
         let wrong = filed(claim("GET shop.example/{page}", &[200]))?;
         assert!(wrong.contains("refuted"), "{wrong}");
         filed(claim("GET shop.example/{file} type=image/png", &[200]))?;
@@ -3931,7 +3943,7 @@ mod tests {
         ] {
             say(
                 &format!("propose on all captures: {what}"),
-                propose_on_all(&store, claim),
+                propose_on_all(&store, claim, &[]),
             );
         }
         say("ask about=uncovered", ask_uncovered());
@@ -3951,7 +3963,7 @@ mod tests {
         };
         say(
             "propose on all captures: the persisted query's response",
-            propose_on_all(&store, featured),
+            propose_on_all(&store, featured, &[]),
         );
         assert!(!applies()?);
         insta::assert_snapshot!("graphql", log);
@@ -4224,7 +4236,7 @@ mod tests {
             premises: BTreeSet::new(),
         };
         let on_all = |endpoint: &str, script: &str, module: Option<&str>| {
-            propose_on_all(&store, claim(endpoint, script, module))
+            propose_on_all(&store, claim(endpoint, script, module), &[])
         };
         let (cart, app) = (
             "GET shop.example/api/cart/{id}",
@@ -4662,7 +4674,7 @@ mod tests {
         for (what, claim) in proposals {
             let reply = say(
                 &format!("propose all_captures=true: {what}"),
-                propose_on_all(&store, claim),
+                propose_on_all(&store, claim, &[]),
             );
             first.get_or_insert(reply);
         }
@@ -4862,6 +4874,13 @@ mod tests {
             propose(&store, uses("Express", None), &cite),
         );
         say("explain: Nginx 1.25.3", explain(&store, id_in(&held)));
+        // No capture is about a claim read from facts: `all_captures` uses what is named.
+        let named =
+            propose_on_all(&store, uses("Nginx", None), &cite).map_err(|r| r.to_string())?;
+        assert!(
+            named.contains("\nheld ") && !named.contains("no capture"),
+            "{named}"
+        );
         let written = dir.path().join("facts.json");
         std::fs::write(
             &written,
@@ -5507,7 +5526,7 @@ mod tests {
             "kind": "message_schema", "endpoint": "WS chat.example/presence", "direction": "sent",
             "schema": {"required": ["type"]},
         }))?;
-        let filed = propose_on_all(&store, presence).map_err(|r| r.to_string())?;
+        let filed = propose_on_all(&store, presence, &[]).map_err(|r| r.to_string())?;
         assert!(filed.contains("\nheld "), "{filed}");
         let subject = format!("{} {}", ids[0], ids[1]);
         let reply =
@@ -5624,7 +5643,7 @@ mod tests {
             statuses("POST api.shop.example/v1/events", &[204]),
         ];
         for claim in filed {
-            let reply = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+            let reply = propose_on_all(&store, claim, &[]).map_err(|r| r.to_string())?;
             assert!(reply.contains("\nheld "), "{reply}");
         }
         // A claim about something other than captures is held too, and is not rerun.
@@ -5690,7 +5709,7 @@ mod tests {
             }),
             premises: BTreeSet::new(),
         };
-        let held = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+        let held = propose_on_all(&store, claim, &[]).map_err(|r| r.to_string())?;
         assert!(held.contains("\nheld "), "{held}");
         let newer = import(
             "cart.v2.session",
@@ -5737,7 +5756,7 @@ mod tests {
             }),
             premises: BTreeSet::new(),
         };
-        let held = propose_on_all(&store, claim).map_err(|r| r.to_string())?;
+        let held = propose_on_all(&store, claim, &[]).map_err(|r| r.to_string())?;
         assert!(held.contains("\nheld "), "{held}");
         let newer = import(
             "cart.v2.session",
