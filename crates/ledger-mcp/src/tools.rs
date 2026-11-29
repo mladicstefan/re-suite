@@ -1466,7 +1466,7 @@ fn session_naming(
 }
 
 /// The stored exchange `id`, or `None` if it is over the size limit or does not read.
-fn readable_exchange(store: &Store, id: &EvidenceId) -> Option<HttpExchange> {
+pub fn readable_exchange(store: &Store, id: &EvidenceId) -> Option<HttpExchange> {
     let bytes = store.evidence(id).ok()??;
     (bytes.len() <= MAX_PARSED_EVIDENCE)
         .then(|| rmcp::serde_json::from_slice(&bytes).ok())
@@ -3408,6 +3408,67 @@ mod tests {
             2,
             "{rows}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_login_playbook_applies_once_a_session_sends_a_cookie_or_a_token() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let applies = || -> Result<bool, Box<dyn std::error::Error>> {
+            let listed =
+                ask(&store, About::Playbooks, None, None, None).map_err(|r| r.to_string())?;
+            Ok(listed.contains("sessions-and-login"))
+        };
+        let import = |name: &str, text: &str| -> TestResult {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            let path = file.to_str().ok_or("path")?;
+            add_evidence(&store, EvidenceKind::Session, path).map_err(|r| r.to_string())?;
+            Ok(())
+        };
+        assert!(!applies()?, "nothing is captured yet");
+        import("api.session", include_str!("../tests/fixtures/api.session"))?;
+        assert!(!applies()?, "no request of this session signs in");
+        // A login, a token used, the token rotated, and the old one sent once more.
+        import(
+            "login.session",
+            include_str!("../tests/fixtures/login.session"),
+        )?;
+        assert!(applies()?);
+        let text = ask(
+            &store,
+            About::Playbooks,
+            None,
+            Some("sessions-and-login"),
+            None,
+        )
+        .map_err(|r| r.to_string())?;
+        assert!(text.contains("ask about=flows") && text.contains("\"kind\": \"flows_from\""));
+        // The playbook's steps on its own session end as its text says.
+        let flows = |endpoint: &str, source: &str, source_place: &str| Claim {
+            kind: ClaimKind::FlowsFrom(ledger_core::FlowsFrom {
+                endpoint: endpoint.into(),
+                place: "header:authorization".into(),
+                source: source.into(),
+                source_place: source_place.into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let filed = |claim| propose_on_all(&store, claim).map_err(|r| r.to_string());
+        let (me, any) = (
+            "GET api.shop.example/v1/me",
+            "POST api.shop.example/v1/{action}",
+        );
+        let held = filed(flows(me, any, "body:/token"))?;
+        assert!(
+            held.contains("held on 2 runs; 1 more of the captures"),
+            "{held}"
+        );
+        let stale = filed(flows("GET api.shop.example/v1/orders", any, "body:/token"))?;
+        assert!(stale.contains("so the value was replaced"), "{stale}");
+        let narrow = filed(flows(me, "POST api.shop.example/v1/login", "body:/token"))?;
+        assert!(narrow.contains("refuted by"), "{narrow}");
         Ok(())
     }
 

@@ -724,8 +724,9 @@ impl SentFrom {
     }
 }
 
-/// Requests send a value an earlier response of their session gave. Checked on sessions
-/// with the exchanges they name, in the order sent.
+/// Requests send a value an earlier response in their session gave.
+// Checked on sessions with the exchanges they name, in the order sent; the doc comment
+// above is the tool schema's description, so it stays one sentence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FlowsFrom {
     /// The requests' endpoint, see [`Endpoint`].

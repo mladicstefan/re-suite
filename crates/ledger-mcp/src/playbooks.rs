@@ -5,11 +5,11 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use ledger_core::{EvidenceId, EvidenceKind, Ledger};
+use ledger_core::{EvidenceId, EvidenceKind, HttpExchange, Ledger};
 use ledger_store::Store;
 
 use crate::runner::{AST_GREP, FINGERPRINT};
-use crate::tools::{Rejection, coverage, recovered, reject, session};
+use crate::tools::{Rejection, coverage, readable_exchange, recovered, reject, session};
 
 struct Playbook {
     /// The name agents ask for it by.
@@ -23,7 +23,7 @@ struct Playbook {
     text: &'static str,
 }
 
-static PLAYBOOKS: [Playbook; 8] = [
+static PLAYBOOKS: [Playbook; 9] = [
     Playbook {
         id: "capture-a-session",
         title: "1. Capture a session",
@@ -79,6 +79,13 @@ static PLAYBOOKS: [Playbook; 8] = [
         applies: holds_two_sessions_of_one_site,
         why: "the ledger holds two sessions of one site: their approved hosts have one in common",
         text: include_str!("../../../playbooks/web/9-compare-two-versions.md"),
+    },
+    Playbook {
+        id: "sessions-and-login",
+        title: "7. Sessions and login",
+        applies: holds_a_signed_in_request,
+        why: "a session holds a request that sends a `Cookie` or `Authorization` header",
+        text: include_str!("../../../playbooks/web/7-sessions-and-login.md"),
     },
 ];
 
@@ -163,6 +170,22 @@ fn holds_a_request_code_sent(store: &Store, ledger: &Ledger) -> bool {
         session(store, id).is_ok_and(|record| {
             let mut sent = record.exchanges().iter();
             sent.any(|sent| !sent.stack.is_empty())
+        })
+    })
+}
+
+/// Whether a session sends a `Cookie` or `Authorization` header in one of its requests,
+/// read until the first one does. A session whose record does not read counts too:
+/// asking about its requests says why.
+fn holds_a_signed_in_request(store: &Store, ledger: &Ledger) -> bool {
+    let signed_in = |exchange: HttpExchange| {
+        let mut headers = exchange.request.headers.iter();
+        headers.any(|h| ["cookie", "authorization"].contains(&&*h.name.to_ascii_lowercase()))
+    };
+    ledger.evidence_of(EvidenceKind::Session).any(|id| {
+        session(store, id).map_or(true, |record| {
+            let mut sent = record.exchanges().iter();
+            sent.any(|s| readable_exchange(store, &s.exchange).is_some_and(signed_in))
         })
     })
 }

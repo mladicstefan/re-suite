@@ -195,6 +195,8 @@ once, on a ledger of 100,000 claims.
 | `ask about=uncovered` once the index is read: 10,000 exchanges in 3,502 groups, 200 standing claims (28 November) | 19 ms: grouping 6 ms, coverage 13 ms |
 | `ask about=changes` once the captures are read: two sessions of 10,000 exchanges, 200 held claims rerun on the newer, 189 of them with no capture there (29 November) | comparison 16 ms; rerun 1.3 s, most of it the moved-endpoint search over every capture for each claim without one |
 | `ask about=trace` through the server: 10,000 requests to one endpoint in 20 stacks, a 640 KB script and its 97 modules (29 November) | 35 ms, the fastest of 40 runs (medians of two sets of 20: 35 and 45 ms); 32 ms with a 12 KB script, 6.2 ms with 1,000 requests; one capture, which reads the session and no index, 15 ms: reading the 4.1 MB session record is the largest part, then the index, not the script |
+| `ask about=flows` once a session is read: the last of 10,000 exchanges, one value in no other (29 November) | 14.5 ms, most of it listing the values of each earlier exchange |
+| A `flows_from` check on 10,000 exchanges, 3,341 of them about the claim, from their stored bytes (29 November) | 22 ms, most of it decoding the captures and the session record |
 
 What the baseline shows:
 
@@ -586,8 +588,36 @@ The playbooks:
       so a rerun on one finds no evidence for `sent_from`, and OpenAPI states
       nothing of it. Where a signature is computed is the agent's reading of the
       code; only the key and the parts are checked
-- [ ] **7. Sessions and login.** A flow claim: a value in one request
-      comes from an earlier response or cookie
+- [x] **7. Sessions and login.** A flow claim: a value in one request
+      comes from an earlier response or cookie.
+      Built: `flows_from`, the requests' endpoint and a place in them
+      (`header:`, `cookie:`, `query:`, `body:/pointer`) and the source endpoint
+      and a place in its response (`header:`, `set-cookie:`, `body:/pointer`),
+      checked on sessions and the exchanges they name, in the order sent: each
+      request that sends a value must hold what the newest earlier source
+      response gave, and only values of 8 bytes or more count. A refutation
+      names both captures and gives lengths, never a value, and says when the
+      request holds what an older response gave, as a rotated token does; a held
+      verdict counts apart the requests that sent no value (`skipped`).
+      `all_captures` adds the sessions that recorded a capture it is about,
+      through the function `sent_from` gathers its sessions with.
+      `ask about=flows` lists for each value of a request where it first
+      appeared earlier in its session, a response before a request, and the
+      claim to propose. Tested on a hand-written session of a login, a refresh
+      and a stale token. On a synthetic session of 10,000 exchanges the search
+      takes 14.5 ms and the check 22 ms once the captures are read, bound by
+      decoding them; through the server the question takes 0.18 s, against
+      0.015 s for `ask about=all`, reading each earlier exchange from its file.
+      Open: a value inside a larger one in a response, such as a code in a
+      `Location` address; form and base64 bodies and the path are not read; a
+      response counts from when its request was sent, since the session records
+      no time of answer; a value derived from another (hashed, re-signed) is not
+      followed. A flow claim covers no endpoint in `ask about=uncovered` and is
+      not exported, where OpenAPI links could state one, and `ask about=changes`
+      counts it as not rerun, since a build of exchanges keeps no session order.
+      The playbook applies to
+      any session that sends a cookie, so it does not stop applying once its
+      work is done
 - [ ] **8. GraphQL, WebSocket and WebAssembly.** Operations and frames as
       claims; a module's imports and exports as facts
       WebSocket, built: `ledger-capture web` keeps each socket on an approved host

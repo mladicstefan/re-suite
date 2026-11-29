@@ -73,7 +73,7 @@ Only the first playbook touches the target, and only a person can start it.
 
 Each playbook is a file in `playbooks/web/`. An agent asks the server which ones apply
 to what its ledger holds (`ask about=playbooks`) and gets the text of one by its id.
-Playbooks 1 to 6, the WebSocket part of the eighth (`8b`) and the ninth are written so far.
+Playbooks 1 to 7, the WebSocket part of the eighth (`8b`) and the ninth are written so far.
 
 Three rules hold in every playbook. Static analysis comes first, and a new capture
 is asked for only when saved evidence cannot answer. Recovered code and names are
@@ -93,7 +93,9 @@ about=uncovered`, and `ledger-cli --openapi`), the WebSocket part of playbook 8
 a socket summed up by `ask`), playbook 9 (`ask about=changes` between two sessions,
 with the held claims rerun on the newer), playbook 6 (the trace of a captured request
 to the module of recovered code that sent it, `ask about=trace`, and the claim that an
-endpoint's requests are sent from there, `sent_from`), and the server's list of the playbooks that apply. What each tool did on
+endpoint's requests are sent from there, `sent_from`), playbook 7 (`flows_from`, and `ask
+about=flows` for where a request's token, cookie or CSRF value came from earlier in
+its session), and the server's list of the playbooks that apply. What each tool did on
 a real minified bundle is in `docs/trials/web-tools.md`.
 
 ## Claim kinds
