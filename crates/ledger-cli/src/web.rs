@@ -205,6 +205,10 @@ enum Pending {
     Module(Address),
     /// The page's requests are held for approval from now on.
     Fence(String),
+    /// Another command that readies a page. Chromium carries a tab's settings over to
+    /// the process a navigation starts only once the tab has answered: a page opened
+    /// sooner loads with some of its events never reported.
+    Setup(String),
 }
 
 /// Everything the browser reported, kept until the session ends.
@@ -367,14 +371,15 @@ impl Recorder {
     }
 
     /// The session of a tab, the first one or the one `target` names, once its
-    /// requests are held for approval.
+    /// requests are held for approval and it has answered the rest of its setup.
     fn tab(&mut self, browser: &mut Browser, target: Option<&str>) -> anyhow::Result<String> {
         let fenced = |r: &mut Self| {
             let session = match target {
                 Some(target) => r.pages.get(target),
                 None => r.pages.values().next(),
             }?;
-            r.fenced.contains(session).then(|| session.clone())
+            let ready = |p: &Pending| !matches!(p, Pending::Setup(s) if s == session);
+            (r.fenced.contains(session) && r.pending.values().all(ready)).then(|| session.clone())
         };
         (self.until(browser, ANSWER_LIMIT, fenced)?).context(
             "Chromium opened no tab that holds its requests for approval; nothing was sent",
@@ -557,8 +562,13 @@ impl Recorder {
         // A worker has no fetch domain of its own: its page holds its requests.
         for (method, params) in commands {
             let id = browser.send(Some(&session), method, params)?;
-            if method == "Fetch.enable" && attached.target_info.kind == "page" {
-                self.pending.insert(id, Pending::Fence(session.clone()));
+            if attached.target_info.kind == "page" {
+                let pending = if method == "Fetch.enable" {
+                    Pending::Fence(session.clone())
+                } else {
+                    Pending::Setup(session.clone())
+                };
+                self.pending.insert(id, pending);
             }
         }
         if let Ok(document) = Address::new(attached.target_info.url) {
