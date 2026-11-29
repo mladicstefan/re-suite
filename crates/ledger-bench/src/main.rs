@@ -19,8 +19,8 @@ use ledger_core::flow::origins;
 use ledger_core::traffic::{Indexed, group};
 use ledger_core::{
     Body, Claim, ClaimId, ClaimKind, Event, EvidenceId, EvidenceKind, FieldLayout, FlowsFrom,
-    Header, HttpExchange, HttpRequest, HttpResponse, Ledger, MemoryLayout, Session, Status,
-    StatusSet, Verdict, admit,
+    GraphqlOperation, Header, HttpExchange, HttpRequest, HttpResponse, Ledger, MemoryLayout,
+    OperationType, Session, Status, StatusSet, Verdict, admit,
 };
 use ledger_store::{Store, replay};
 
@@ -542,7 +542,7 @@ fn traffic() -> (Vec<Indexed>, Vec<HttpExchange>) {
         }))
         .chain((0..900).map(|n| {
             let body = format!(
-                r#"{{"operationName": "Op{}", "variables": {{"n": {n}}}}}"#,
+                r#"{{"operationName": "Op{0}", "query": "query Op{0} {{ items {{ id }} }}", "variables": {{"n": {n}}}}}"#,
                 n % 9
             );
             let url = "https://api.example/graphql".to_owned();
@@ -560,8 +560,10 @@ fn traffic() -> (Vec<Indexed>, Vec<HttpExchange>) {
     (stored.iter().map(Indexed::of).collect(), stored)
 }
 
-/// 200 claims that stand: 13 cover all but the docs pages, 10 of them one GraphQL
-/// operation each, and 187 are about endpoints the traffic shows nothing of.
+/// 200 claims that stand: 22 cover all but the docs pages, of them 9 `graphql_operation`
+/// claims on the address and 10 status claims on one GraphQL operation each, and 178
+/// are about endpoints the traffic shows nothing of. The operation claims come first,
+/// so each row of an operation is tried against every one of them.
 fn standing() -> Vec<ClaimKind> {
     let statuses = |endpoint: String| {
         ClaimKind::StatusSet(StatusSet {
@@ -569,17 +571,24 @@ fn standing() -> Vec<ClaimKind> {
             statuses: [200].into(),
         })
     };
+    let operation = |n: u32| {
+        ClaimKind::GraphqlOperation(GraphqlOperation {
+            endpoint: "POST api.example/graphql".into(),
+            operation: format!("Op{n}"),
+            operation_type: OperationType::Query,
+            fields: ["items".to_owned()].into(),
+        })
+    };
     let covering = [
         "GET site.example/{page} type=text/html",
         "GET cdn.example/static/{file}",
         "GET api.example/v1/items/{id}",
     ];
-    (covering.into_iter().map(str::to_owned))
+    let named = (covering.into_iter().map(str::to_owned))
         .chain((0..10).map(|n| format!("POST api.example/graphql body.operationName=Op{n}")))
-        .chain((0..100).map(|n| format!("GET api.example/v2/thing{n}/{{id}}")))
-        .chain((0..87).map(|n| format!("GET site.example/docs/{{page}} type=application/x-{n}")))
-        .map(statuses)
-        .collect()
+        .chain((0..91).map(|n| format!("GET api.example/v2/thing{n}/{{id}}")))
+        .chain((0..87).map(|n| format!("GET site.example/docs/{{page}} type=application/x-{n}")));
+    (0..9).map(operation).chain(named.map(statuses)).collect()
 }
 
 /// What `ask about=uncovered` computes once it has read the index: the grouping, and
@@ -602,6 +611,10 @@ fn uncovered_rows() -> Res {
         (groups, open) = (grouped.len(), covered.iter().filter(|c| !**c).count());
     }
     assert_eq!((groups, open), (3_510, 100), "the grouping did the work");
+    let read = |at: usize| Ok::<_, Infallible>(stored[at].clone());
+    let operations = covered(&group(&captured), &captured, &claims[..9], read)?;
+    let operations = operations.iter().filter(|c| **c).count();
+    assert_eq!(operations, 9, "each operation claim covers its own row");
     let total: Vec<Duration> = grouping
         .iter()
         .zip(&covering)

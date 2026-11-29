@@ -10,17 +10,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use graphql_parser::query;
 use hmac::{Hmac, KeyInit, Mac};
 use ledger_core::code_facts::{Named, fits, named_in, same_shape};
 use ledger_core::flow::{self, MIN_VALUE};
 use ledger_core::session::{Direction, Frame, Message, Place, Sent, Socket};
-use ledger_core::traffic::{Group, Indexed};
+use ledger_core::traffic::{self, Group, Indexed};
 use ledger_core::{
     BinaryFacts, Body, CheckerRef, ClaimId, ClaimKind, CodeFacts, Counterexample, Endpoint,
     EvidenceId, EvidenceKind, FieldKind, FlowsFrom, Function, FunctionRef, HttpExchange,
-    HttpRequest, MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, RequestSignature,
-    ResponseSchema, SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart, SourceTree,
-    TechnologyFacts, Verdict, media_type,
+    HttpRequest, MemoryLayout, MessageSchema, Mismatch, NamesEndpoint, OperationType,
+    RequestSignature, ResponseSchema, SentFrom, Session, SigAlgorithm, SigEncoding, SignedPart,
+    SourceTree, TechnologyFacts, Verdict, media_type,
 };
 use md5::Digest as _;
 use rayon::prelude::*;
@@ -721,7 +722,11 @@ fn http_exchange(bytes: &[u8]) -> Result<HttpExchange, String> {
 /// a body outside the endpoint's scope, or for a response claim another status.
 /// `None` if the claim speaks about it. Unrelated traffic must not be able to refute
 /// a claim, or to make it look checked.
-fn not_about(endpoint: &Endpoint<'_>, scope: &Scope, exchange: &HttpExchange) -> Option<String> {
+fn not_about(
+    endpoint: &Endpoint<'_>,
+    scope: &Scope<'_>,
+    exchange: &HttpExchange,
+) -> Option<String> {
     let request = &exchange.request;
     let response = exchange.response.as_ref();
     let mismatch = endpoint.mismatch(exchange);
@@ -741,8 +746,11 @@ fn not_about(endpoint: &Endpoint<'_>, scope: &Scope, exchange: &HttpExchange) ->
     if let Some(what) = scope.excludes(response.map(|r| r.status)) {
         return Some(what);
     }
+    let Some(mismatch) = mismatch else {
+        return scope.excludes_request(request);
+    };
     // The body can hold keys and tokens too; a media type is only a name.
-    match (mismatch?, response.and_then(media_type)) {
+    match (mismatch, response.and_then(media_type)) {
         (Mismatch::Body, _) => {
             Some("a request whose body does not meet the endpoint's body conditions".into())
         }
@@ -1700,9 +1708,172 @@ impl<'e> Checker<'e> for FlowsFromChecker {
     }
 }
 
+/// The longest GraphQL document read, in bytes. What a client sends is a few kilobytes.
+pub const MAX_DOCUMENT: usize = 256 << 10;
+
+pub struct GraphqlOperationChecker;
+
+impl Checker<'_> for GraphqlOperationChecker {
+    const ID: &'static str = "graphql_operation";
+    const VERSION: u32 = 1;
+    type Claim = ledger_core::GraphqlOperation;
+    type Evidence = HttpExchange;
+
+    fn check(
+        &self,
+        claim: &Self::Claim,
+        evidence: &[Item<HttpExchange>],
+        deadline: Instant,
+    ) -> Result<Verdict, CheckError> {
+        let unread = AtomicBool::new(false);
+        let verdict = replay(evidence, deadline, |exchange| {
+            // A document that is not read neither refutes the claim nor counts towards it.
+            operation_holds(claim, &exchange.request).unwrap_or_else(|| {
+                unread.store(true, Ordering::Relaxed);
+                Ok(())
+            })
+        });
+        Ok(match verdict {
+            Verdict::Held { .. } if unread.load(Ordering::Relaxed) => Verdict::Inconclusive {
+                reason: format!(
+                    "a document is over {MAX_DOCUMENT} bytes, nests deeper than the parser reads, or has a block string with whitespace the parser cannot read, and was not read"
+                ),
+            },
+            verdict => verdict,
+        })
+    }
+}
+
+/// Whether the document a request carries gives the claim's operation its type and
+/// root fields, and if not, what it shows. `None` for a document that is not read.
+fn operation_holds(
+    claim: &ledger_core::GraphqlOperation,
+    request: &HttpRequest,
+) -> Option<Result<(), String>> {
+    // Only a request that carries a document is about the claim.
+    let document = traffic::graphql(request).1.unwrap_or_default();
+    // graphql-parser 0.4.1 panics on a block string whose indent holds whitespace
+    // outside ASCII: it slices the line inside the character.
+    let unsafe_block = document.contains("\"\"\"")
+        && (document.chars()).any(|c| c.is_whitespace() && !c.is_ascii());
+    if document.len() > MAX_DOCUMENT || unsafe_block {
+        return None;
+    }
+    let parsed = match parse_document(&document)? {
+        Ok(parsed) => parsed,
+        Err(detail) => return Some(Err(detail)),
+    };
+    Some(operation_reads(claim, &parsed))
+}
+
+/// A captured document parsed, or why it does not parse. `None` for one that is not
+/// read: past the parser's 50 nested brackets, where it stops rather than overflow the
+/// stack, or one it panics on, as graphql-parser 0.4.1 was found to on one input.
+fn parse_document(document: &str) -> Option<Result<query::Document<'_, &str>, String>> {
+    match std::panic::catch_unwind(|| graphql_parser::parse_query::<&str>(document)) {
+        Err(_) => None,
+        Ok(Ok(parsed)) => Some(Ok(parsed)),
+        Ok(Err(e)) if e.to_string().contains("Recursion limit exceeded") => None,
+        // The first line says where; the rest can quote the document.
+        Ok(Err(e)) => {
+            let e = e.to_string();
+            let at = e.lines().next().unwrap_or_default();
+            let at = at.trim_start_matches("query parse error: ");
+            Some(Err(format!("the document does not parse: {at}")))
+        }
+    }
+}
+
+/// What a parsed document says of the claim's operation, against the claim.
+fn operation_reads<'d>(
+    claim: &ledger_core::GraphqlOperation,
+    document: &'d query::Document<'d, &'d str>,
+) -> Result<(), String> {
+    use query::{Definition, OperationDefinition as Op};
+    let operations = (document.definitions.iter()).filter_map(|definition| match definition {
+        Definition::Operation(Op::Query(q)) => {
+            Some((OperationType::Query, q.name, &q.selection_set))
+        }
+        Definition::Operation(Op::Mutation(m)) => {
+            Some((OperationType::Mutation, m.name, &m.selection_set))
+        }
+        Definition::Operation(Op::Subscription(s)) => {
+            Some((OperationType::Subscription, s.name, &s.selection_set))
+        }
+        Definition::Operation(Op::SelectionSet(s)) => Some((OperationType::Query, None, s)),
+        Definition::Fragment(_) => None,
+    });
+    let operations: Vec<_> = operations.collect();
+    let Some((kind, _, selected)) =
+        (operations.iter()).find(|(_, name, _)| *name == Some(claim.operation.as_str()))
+    else {
+        let held: Vec<String> = (operations.iter())
+            .map(|(_, name, _)| name.map_or_else(|| "an unnamed one".into(), |n| format!("`{n}`")))
+            .collect();
+        return Err(format!(
+            "the document holds no operation `{}`, only {}",
+            claim.operation,
+            held.join(", ")
+        ));
+    };
+    if *kind != claim.operation_type {
+        return Err(format!("`{}` is a {}", claim.operation, kind.word()));
+    }
+    let fields = root_fields(document, selected)?;
+    if fields
+        .iter()
+        .copied()
+        .ne(claim.fields.iter().map(String::as_str))
+    {
+        let fields: Vec<String> = fields.iter().map(|f| format!("`{f}`")).collect();
+        return Err(format!(
+            "`{}` selects {} at the root",
+            claim.operation,
+            fields.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// The names of the fields a selection set selects at its own level, through inline
+/// fragments and the fragments it spreads, each spread once.
+fn root_fields<'d>(
+    document: &'d query::Document<'d, &'d str>,
+    selected: &'d query::SelectionSet<'d, &'d str>,
+) -> Result<BTreeSet<&'d str>, String> {
+    let fragments: BTreeMap<&str, &query::SelectionSet<'_, &str>> = (document.definitions.iter())
+        .filter_map(|definition| match definition {
+            query::Definition::Fragment(f) => Some((f.name, &f.selection_set)),
+            query::Definition::Operation(_) => None,
+        })
+        .collect();
+    let (mut fields, mut spread, mut sets) = (BTreeSet::new(), BTreeSet::new(), vec![selected]);
+    while let Some(set) = sets.pop() {
+        for item in &set.items {
+            match item {
+                query::Selection::Field(field) => {
+                    fields.insert(field.name);
+                }
+                query::Selection::InlineFragment(inline) => sets.push(&inline.selection_set),
+                query::Selection::FragmentSpread(s) if spread.insert(s.fragment_name) => {
+                    let fragment = fragments.get(s.fragment_name).ok_or_else(|| {
+                        format!(
+                            "the document spreads fragment `{}`, which it does not define",
+                            s.fragment_name
+                        )
+                    })?;
+                    sets.push(fragment);
+                }
+                query::Selection::FragmentSpread(_) => {}
+            }
+        }
+    }
+    Ok(fields)
+}
+
 /// Every checker with its version. A checker missing here would have its verdicts
 /// ignored once the log lists the current checkers, so `run` refuses to run one.
-pub const CHECKERS: [(&str, u32); 18] = [
+pub const CHECKERS: [(&str, u32); 19] = [
     (FormatChecker::ID, FormatChecker::VERSION),
     (CallEdgeChecker::ID, CallEdgeChecker::VERSION),
     (TechnologyChecker::ID, TechnologyChecker::VERSION),
@@ -1721,6 +1892,10 @@ pub const CHECKERS: [(&str, u32); 18] = [
     (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
     (SentFromChecker::ID, SentFromChecker::VERSION),
     (FlowsFromChecker::ID, FlowsFromChecker::VERSION),
+    (
+        GraphqlOperationChecker::ID,
+        GraphqlOperationChecker::VERSION,
+    ),
 ];
 
 /// The checker that `check_claim` runs for a claim, by id and version. With the
@@ -1746,6 +1921,10 @@ pub fn checker_of(claim: &ClaimKind) -> CheckerRef {
         ClaimKind::ResponseSchema(_) => (SchemaChecker::ID, SchemaChecker::VERSION),
         ClaimKind::MessageSchema(_) => (MessageSchemaChecker::ID, MessageSchemaChecker::VERSION),
         ClaimKind::FlowsFrom(_) => (FlowsFromChecker::ID, FlowsFromChecker::VERSION),
+        ClaimKind::GraphqlOperation(_) => (
+            GraphqlOperationChecker::ID,
+            GraphqlOperationChecker::VERSION,
+        ),
     };
     CheckerRef {
         id: id.to_owned(),
@@ -1781,7 +1960,7 @@ fn decode<'e, E>(
 }
 
 /// Which of an endpoint's exchanges a web claim is about.
-enum Scope {
+enum Scope<'a> {
     /// Every request, answered or not.
     Any,
     /// Requests that got a response.
@@ -1790,9 +1969,24 @@ enum Scope {
     Accepted,
     /// Responses with exactly this status.
     Status(u16),
+    /// Requests that name this GraphQL operation and carry a document.
+    Operation(&'a str),
 }
 
-impl Scope {
+impl Scope<'_> {
+    /// Why a request is not about a claim on one GraphQL operation, if it is not.
+    fn excludes_request(&self, request: &HttpRequest) -> Option<String> {
+        let Self::Operation(name) = self else {
+            return None;
+        };
+        let (named, document) = traffic::graphql(request);
+        if named.as_deref() != Some(*name) {
+            return Some(format!("a request that does not name operation `{name}`"));
+        }
+        (document.is_none())
+            .then(|| "a request that carries no document, as a persisted query does".into())
+    }
+
     /// Why a capture with this response status is not about the claim, if it is not.
     fn excludes(&self, got: Option<u16>) -> Option<String> {
         match (self, got) {
@@ -1810,8 +2004,9 @@ impl Scope {
 
 /// The endpoint a web claim is about and which of its exchanges, or `None` for a
 /// claim about snapshots or binaries.
-fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
+fn scope(claim: &ClaimKind) -> Option<(&str, Scope<'_>)> {
     match claim {
+        ClaimKind::GraphqlOperation(c) => Some((&c.endpoint, Scope::Operation(&c.operation))),
         ClaimKind::StatusSet(c) => Some((&c.endpoint, Scope::Answered)),
         ClaimKind::RequestBodySchema(c) => Some((&c.endpoint, Scope::Any)),
         ClaimKind::RequestHeader(c) => Some((&c.endpoint, Scope::Any)),
@@ -1835,7 +2030,7 @@ fn scope(claim: &ClaimKind) -> Option<(&str, Scope)> {
 
 /// A flow claim's two endpoints and which of their exchanges it reads: every request
 /// to the first, and the answered ones of the second.
-fn flow_scopes(claim: &FlowsFrom) -> [(&str, Scope); 2] {
+fn flow_scopes(claim: &FlowsFrom) -> [(&str, Scope<'_>); 2] {
     [
         (&claim.endpoint, Scope::Any),
         (&claim.source, Scope::Answered),
@@ -1844,7 +2039,7 @@ fn flow_scopes(claim: &FlowsFrom) -> [(&str, Scope); 2] {
 
 /// Every endpoint a claim reads captures of, with which of them: one for a web claim,
 /// two for a flow claim, none for a claim about snapshots or binaries.
-fn scopes(claim: &ClaimKind) -> [Option<(&str, Scope)>; 2] {
+fn scopes(claim: &ClaimKind) -> [Option<(&str, Scope<'_>)>; 2] {
     match claim {
         ClaimKind::FlowsFrom(c) => flow_scopes(c).map(Some),
         _ => [scope(claim), None],
@@ -1879,9 +2074,31 @@ pub fn is_about(claim: &ClaimKind, exchange: &HttpExchange) -> bool {
         })
 }
 
+/// A capture as `claim` needs it to say whether the claim is about it: what the index
+/// holds, or the stored capture where the claim reads more than the index holds. `None`
+/// when the index already rules it out.
+///
+/// # Errors
+/// `read` fails.
+pub fn capture_for<E>(
+    claim: &ClaimKind,
+    endpoint: &Endpoint<'_>,
+    indexed: &Indexed,
+    read: impl FnOnce() -> Result<HttpExchange, E>,
+) -> Result<Option<HttpExchange>, E> {
+    let ClaimKind::GraphqlOperation(c) = claim else {
+        return indexed.for_endpoint(endpoint, read);
+    };
+    // The index holds the operation a request names; the document only the capture.
+    if !(indexed.names(&c.operation) && endpoint.matches_line(&indexed.method, &indexed.url)) {
+        return Ok(None);
+    }
+    read().map(Some)
+}
+
 /// For each group of captured traffic, whether a claim in `claims` is about at least
 /// one of its captures, decided as [`is_about`] decides it. `read` gives the stored
-/// capture at a position of `captured`, for an endpoint that reads the body.
+/// capture at a position of `captured`, for a claim that reads more than the index holds.
 ///
 /// # Errors
 /// `read` fails.
@@ -1904,7 +2121,7 @@ pub fn covered<E>(
                 continue;
             }
             for &at in &group.captures {
-                let exchange = captured[at].for_endpoint(endpoint, || read(at))?;
+                let exchange = capture_for(claim, endpoint, &captured[at], || read(at))?;
                 if exchange.is_some_and(|e| is_about(claim, &e)) {
                     found = true;
                     break 'claims;
@@ -2471,6 +2688,10 @@ pub fn check_claim(
             sockets(evidence, claim),
             limit,
         ),
+        ClaimKind::GraphqlOperation(c) => {
+            let captures = exchanges(evidence, claim);
+            run(&GraphqlOperationChecker, id, c, captures, limit)
+        }
         ClaimKind::RequestSignature(c) => {
             // The key travels with the captures as secret evidence; it is not a capture.
             let captures: Vec<Raw<'_>> = (evidence.iter())
@@ -3061,6 +3282,241 @@ mod tests {
             matches!(run(asks, &form)?, Verdict::Refuted { counterexample } if counterexample.detail.contains("not JSON"))
         );
         Ok(())
+    }
+
+    /// A GraphQL operation as a client sends it: by POST with its name and document in a
+    /// JSON body, or by GET with both in the query string.
+    fn graphql(get: bool, name: &str, document: Option<&str>) -> HttpExchange {
+        let mut sent = exchange(
+            "https://api.shop.example/graphql",
+            ("a", "b"),
+            "",
+            200,
+            &serde_json::json!({}),
+        );
+        if get {
+            let query = document.map(|d| {
+                format!(
+                    "&query={}",
+                    d.replace(' ', "+").replace('{', "%7B").replace('}', "%7D")
+                )
+            });
+            sent.request.method = "GET".into();
+            sent.request.url = format!(
+                "{}?operationName={name}{}",
+                sent.request.url,
+                query.unwrap_or_default()
+            );
+            sent.request.body = None;
+        } else {
+            let mut body = serde_json::json!({"operationName": name, "variables": {"user": 7}});
+            match document {
+                Some(document) => body["query"] = document.into(),
+                None => {
+                    body["extensions"] =
+                        serde_json::json!({"persistedQuery": {"version": 1, "sha256Hash": "ab12"}});
+                }
+            }
+            sent.request.body = Some(Body::Text(body.to_string()));
+        }
+        sent
+    }
+
+    fn operation_claim(
+        endpoint: &str,
+        name: &str,
+        operation_type: OperationType,
+        fields: &[&str],
+    ) -> ClaimKind {
+        ClaimKind::GraphqlOperation(ledger_core::GraphqlOperation {
+            endpoint: endpoint.into(),
+            operation: name.into(),
+            operation_type,
+            fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+        })
+    }
+
+    /// The claim checked on these captures, through `check_claim` as the server does.
+    fn checked_on(claim: &ClaimKind, captures: &[HttpExchange]) -> Result<Verdict, CheckError> {
+        let stored: Vec<(EvidenceId, Vec<u8>)> = (captures.iter())
+            .map(|c| Ok((EvidenceId::of(&stored(c)?), stored(c)?)))
+            .collect::<Result<_, CheckError>>()?;
+        let raw: Vec<Raw<'_>> = (stored.iter())
+            .map(|(id, bytes)| (id.clone(), EvidenceKind::HttpExchange, &bytes[..]))
+            .collect();
+        check_claim(&ClaimId::of(b"c"), claim, &raw, Duration::from_secs(5))
+    }
+
+    #[test]
+    fn graphql_operation_claims_hold_and_refute_with_what_the_document_shows()
+    -> Result<(), CheckError> {
+        const CART: &str = "query GetCart($u: ID) { mine: cart(user: $u) { sku } ...Me ... on Query { cart { id } } } fragment Me on Query { me { name } }";
+        let captures = [
+            graphql(false, "GetCart", Some(CART)),
+            graphql(true, "GetCart", Some(CART)),
+        ];
+        let claim = |kind, fields: &[&str]| {
+            operation_claim("POST api.shop.example/graphql", "GetCart", kind, fields)
+        };
+        let get = |kind, fields: &[&str]| {
+            operation_claim("GET api.shop.example/graphql", "GetCart", kind, fields)
+        };
+        let refuted = |verdict: Verdict| match verdict {
+            Verdict::Refuted { counterexample } => counterexample.detail,
+            other => format!("{other:?}"),
+        };
+        // Fields are read by name through aliases, inline fragments and spread fragments.
+        let held = |verdict| matches!(verdict, Verdict::Held { runs, .. } if runs.get() == 1);
+        assert!(held(checked_on(
+            &claim(OperationType::Query, &["cart", "me"]),
+            &captures[..1]
+        )?));
+        assert!(held(checked_on(
+            &get(OperationType::Query, &["cart", "me"]),
+            &captures[1..]
+        )?));
+        assert_eq!(
+            refuted(checked_on(
+                &claim(OperationType::Mutation, &["cart", "me"]),
+                &captures[..1]
+            )?),
+            "`GetCart` is a query"
+        );
+        assert_eq!(
+            refuted(checked_on(
+                &claim(OperationType::Query, &["cart"]),
+                &captures[..1]
+            )?),
+            "`GetCart` selects `cart`, `me` at the root"
+        );
+        let query = claim(OperationType::Query, &["cart"]);
+        for (document, detail) in [
+            (
+                "query Other { cart } { me }",
+                "the document holds no operation `GetCart`, only `Other`, an unnamed one",
+            ),
+            (
+                "query GetCart { ...Gone }",
+                "the document spreads fragment `Gone`, which it does not define",
+            ),
+            (
+                "query GetCart { cart(token: \"s3cret\" }",
+                "the document does not parse: Parse error at 1:38",
+            ),
+        ] {
+            let sent = graphql(false, "GetCart", Some(document));
+            assert_eq!(refuted(checked_on(&query, &[sent])?), detail, "{document}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_graphql_operation_claim_is_about_the_requests_that_name_it_with_a_document()
+    -> Result<(), CheckError> {
+        let claim = operation_claim(
+            "POST api.shop.example/graphql",
+            "GetCart",
+            OperationType::Query,
+            &["cart"],
+        );
+        let cart = graphql(false, "GetCart", Some("query GetCart { cart }"));
+        let add = graphql(false, "AddItem", Some("mutation AddItem { add }"));
+        let persisted = graphql(false, "GetCart", None);
+        assert!(is_about(&claim, &cart));
+        assert!(!is_about(&claim, &add) && !is_about(&claim, &persisted));
+        // Given as evidence anyway, each is refused with what it is.
+        for (capture, what) in [
+            (&add, "does not name operation `GetCart`"),
+            (&persisted, "as a persisted query does"),
+        ] {
+            let refused = checked_on(&claim, &[cart.clone(), capture.clone()]);
+            assert!(
+                matches!(&refused, Err(CheckError::NotApplicable(_, why)) if why.contains(what)),
+                "{refused:?}"
+            );
+        }
+        // The index rules out another operation before the capture is read, and the
+        // claim covers the row of its own operation only.
+        let captured = [&cart, &add, &persisted].map(Indexed::of);
+        let endpoint = Endpoint::parse("POST api.shop.example/graphql")
+            .map_err(|e| CheckError::InvalidClaim(e.into()))?;
+        let never = || Err::<HttpExchange, ()>(());
+        assert_eq!(
+            capture_for(&claim, &endpoint, &captured[1], never),
+            Ok(None)
+        );
+        assert_eq!(capture_for(&claim, &endpoint, &captured[0], never), Err(()));
+        let groups = traffic::group(&captured);
+        let stored = [cart, add, persisted];
+        let covered = covered(&groups, &captured, &[&claim], |at| {
+            Ok::<_, ()>(stored[at].clone())
+        });
+        let rows: Vec<(&str, bool)> = groups
+            .iter()
+            .map(|g| g.endpoint.as_str())
+            .zip(covered.unwrap_or_default())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "POST api.shop.example/graphql body.operationName=AddItem",
+                    false
+                ),
+                (
+                    "POST api.shop.example/graphql body.operationName=GetCart",
+                    true
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn documents_past_the_limits_are_not_read() -> Result<(), CheckError> {
+        let claim = operation_claim("POST /graphql", "Q", OperationType::Query, &["a"]);
+        let sent = |document: String| {
+            let mut sent = graphql(false, "Q", Some(&document));
+            sent.request.url = "/graphql".into();
+            sent
+        };
+        let nested = |depth: usize| {
+            sent(format!(
+                "query Q {{ a {}{} }}",
+                "{ a ".repeat(depth),
+                "}".repeat(depth)
+            ))
+        };
+        let unread = [
+            sent(format!("query Q {{ a }} #{}", "x".repeat(MAX_DOCUMENT))),
+            nested(10_000),
+            sent("query Q { a(s: \"\"\"\n  x\n \u{3000}y\n\"\"\") }".into()),
+        ];
+        for capture in &unread {
+            let verdict = checked_on(&claim, &[sent("query Q { a }".into()), capture.clone()])?;
+            assert!(
+                matches!(verdict, Verdict::Inconclusive { .. }),
+                "{verdict:?}"
+            );
+        }
+        // What is not read hides no refutation, and a document of real depth is read.
+        let wrong = sent("query Q { b }".into());
+        let verdict = checked_on(&claim, &[wrong, unread[1].clone()])?;
+        assert!(matches!(verdict, Verdict::Refuted { .. }), "{verdict:?}");
+        let verdict = checked_on(&claim, &[nested(45)])?;
+        assert!(matches!(verdict, Verdict::Held { .. }), "{verdict:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_document_the_parser_panics_on_is_not_read() {
+        // The block string the pre-check keeps from the parser, given to it directly:
+        // graphql-parser 0.4.1 panics on it, and the panic is caught.
+        let panics = "query Q { a(s: \"\"\"\n  x\n \u{3000}y\n\"\"\") }";
+        assert!(parse_document(panics).is_none());
+        assert!(parse_document("query Q { a }").is_some_and(|parsed| parsed.is_ok()));
+        let broken = parse_document("query Q { a(");
+        assert!(broken.is_some_and(|parsed| parsed.is_err()));
     }
 
     #[test]

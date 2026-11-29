@@ -759,6 +759,81 @@ impl FlowsFrom {
     }
 }
 
+/// What a GraphQL operation does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationType {
+    Query,
+    Mutation,
+    Subscription,
+}
+
+impl OperationType {
+    /// As a GraphQL document writes it.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Mutation => "mutation",
+            Self::Subscription => "subscription",
+        }
+    }
+}
+
+/// Requests that name a GraphQL operation carry a document in which it has this type
+/// and selects exactly these root fields. Checked on captures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphqlOperation {
+    /// `METHOD [host]/path`, see [`Endpoint`].
+    pub endpoint: String,
+    /// As the requests name it in `operationName`.
+    pub operation: String,
+    #[serde(rename = "type")]
+    pub operation_type: OperationType,
+    /// Root field names, not aliases.
+    pub fields: BTreeSet<String>,
+}
+
+impl GraphqlOperation {
+    /// Plain sentence shown to the human.
+    fn sentence(&self) -> String {
+        let fields: Vec<String> = self.fields.iter().map(|f| format!("`{f}`")).collect();
+        format!(
+            "`{}` requests that name operation `{}` carry a document in which it is a {} selecting exactly {} at the root.",
+            self.endpoint,
+            self.operation,
+            self.operation_type.word(),
+            fields.join(", ")
+        )
+    }
+
+    /// What admission asks of this kind.
+    fn admissible(&self) -> Result<(), String> {
+        Endpoint::parse(&self.endpoint).map_err(String::from)?;
+        if !is_graphql_name(&self.operation)
+            || self.fields.is_empty()
+            || !self.fields.iter().all(|f| is_graphql_name(f))
+        {
+            return Err(format!(
+                "a graphql_operation claim needs the operation's name and at least one root field, each a GraphQL name of at most {} characters: a letter or `_`, then letters, digits or `_`",
+                traffic::MAX_OPERATION
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `text` is a GraphQL name no longer than an index keeps an operation's.
+fn is_graphql_name(text: &str) -> bool {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    text.len() <= traffic::MAX_OPERATION
+        && text
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && text.bytes().all(word)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClaimKind {
@@ -780,6 +855,7 @@ pub enum ClaimKind {
     MessageSchema(MessageSchema),
     SentFrom(SentFrom),
     FlowsFrom(FlowsFrom),
+    GraphqlOperation(GraphqlOperation),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -822,6 +898,7 @@ impl Claim {
             ClaimKind::MessageSchema(m) => m.endpoint.as_str(),
             ClaimKind::SentFrom(c) => c.endpoint.as_str(),
             ClaimKind::FlowsFrom(f) => f.endpoint.as_str(),
+            ClaimKind::GraphqlOperation(g) => g.endpoint.as_str(),
         }
     }
 
@@ -850,6 +927,7 @@ impl Claim {
                 "technology",
                 "endpoint",
                 "place",
+                "operation",
             ]
             .map(|part| kind.get(part).cloned())
         };
@@ -883,6 +961,7 @@ impl Claim {
             ClaimKind::MessageSchema(c) => c.sentence(),
             ClaimKind::SentFrom(c) => c.sentence(),
             ClaimKind::FlowsFrom(c) => c.sentence(),
+            ClaimKind::GraphqlOperation(c) => c.sentence(),
         }
     }
 }
@@ -1335,6 +1414,7 @@ pub fn admit(claim: Claim) -> Result<WellFormed<Claim>, CoreError> {
         ClaimKind::MessageSchema(c) => c.admissible(),
         ClaimKind::SentFrom(c) => c.admissible(),
         ClaimKind::FlowsFrom(c) => c.admissible(),
+        ClaimKind::GraphqlOperation(c) => c.admissible(),
     };
     admissible.map_err(CoreError::Inadmissible)?;
     Ok(WellFormed(claim))
@@ -1680,12 +1760,17 @@ pub fn string_at<'v>(value: &'v serde_json::Value, path: &[String]) -> Option<&'
         .as_str()
 }
 
-/// A URL's query parameters in order, each name and value percent-decoded.
-fn query_pairs(url: &str) -> Vec<(String, String)> {
+/// A URL's query parameters in order, each name and value as the URL writes it.
+fn raw_query(url: &str) -> impl Iterator<Item = (&str, &str)> {
     let query = url.split('#').next().unwrap_or_default();
     let query = query.split_once('?').map_or("", |(_, q)| q);
     (query.split('&').filter(|p| !p.is_empty()))
         .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+}
+
+/// A URL's query parameters in order, each name and value percent-decoded.
+fn query_pairs(url: &str) -> Vec<(String, String)> {
+    raw_query(url)
         .map(|(name, value)| (percent_decode(name), percent_decode(value)))
         .collect()
 }
@@ -3703,6 +3788,45 @@ mod tests {
         for claim in refused {
             assert!(admit(claim.clone()).is_err(), "{claim:?}");
         }
+    }
+
+    #[test]
+    fn a_graphql_operation_claim_names_its_type_and_root_fields() {
+        let operation = |name: &str, fields: &[&str]| Claim {
+            kind: ClaimKind::GraphqlOperation(GraphqlOperation {
+                endpoint: "POST api.shop.example/graphql".into(),
+                operation: name.into(),
+                operation_type: OperationType::Mutation,
+                fields: fields.iter().map(|f| (*f).to_owned()).collect(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        insta::assert_snapshot!(
+            "graphql_operation",
+            operation("AddToCart", &["cart", "addToCart"]).sentence()
+        );
+        assert!(admit(operation("_Add2", &["__typename"])).is_ok());
+        let long = "a".repeat(traffic::MAX_OPERATION + 1);
+        for (name, fields) in [
+            ("", &["cart"][..]),
+            ("2Add", &["cart"]),
+            ("Add To", &["cart"]),
+            ("Add", &[]),
+            ("Add", &["cart", "a.b"]),
+            (long.as_str(), &["cart"]),
+        ] {
+            assert!(
+                admit(operation(name, fields)).is_err(),
+                "{name:?} {fields:?}"
+            );
+        }
+        let json = serde_json::to_value(operation("AddToCart", &["cart"]).kind);
+        assert_eq!(
+            json.ok(),
+            Some(
+                serde_json::json!({"kind": "graphql_operation", "endpoint": "POST api.shop.example/graphql", "operation": "AddToCart", "type": "mutation", "fields": ["cart"]})
+            )
+        );
     }
 
     #[test]

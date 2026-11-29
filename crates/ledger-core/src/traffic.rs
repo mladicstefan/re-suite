@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::{
     Endpoint, Header, HttpExchange, HttpRequest, HttpResponse, Scope, json_fields, media_type,
-    query_pairs, url_host_and_path,
+    percent_decode, query_pairs, raw_query, url_host_and_path,
 };
 
 /// The longest operation name the index keeps. GraphQL names and JSON-RPC methods
@@ -63,6 +63,16 @@ impl Indexed {
         }
     }
 
+    /// Whether the request names the GraphQL operation `name`, a GraphQL name, which
+    /// [`operation`] writes as it is.
+    #[must_use]
+    pub fn names(&self, name: &str) -> bool {
+        self.operation.as_deref().is_some_and(|written| {
+            let named = written.strip_prefix("body.operationName=");
+            named.or_else(|| written.strip_prefix("?operationName=")) == Some(name)
+        })
+    }
+
     /// The capture as `endpoint` needs it to say whether the capture belongs to it:
     /// what the index holds, or what `read` gives when the endpoint reads the body.
     /// `None` when the request line, or the operation the index holds, already rules
@@ -109,9 +119,7 @@ pub fn operation(request: &HttpRequest) -> Option<String> {
         Some(format!("{field}={}", escaped(value)))
     };
     let Some(fields) = json_fields(request) else {
-        let named = (query_pairs(&request.url).into_iter())
-            .find_map(|(name, value)| (name == "operationName").then_some(value));
-        return written("?operationName", named.as_deref());
+        return written("?operationName", graphql(request).0.as_deref());
     };
     let hash = (fields.get("extensions"))
         .and_then(|extensions| extensions.get("persistedQuery")?.get("sha256Hash"));
@@ -122,6 +130,26 @@ pub fn operation(request: &HttpRequest) -> Option<String> {
     ]
     .into_iter()
     .find_map(|(field, value)| written(field, value.and_then(serde_json::Value::as_str)))
+}
+
+/// What a GraphQL request sends, as GraphQL over HTTP sends it: the operation it names
+/// in `operationName` and its document in `query`, from a JSON object body, or for a
+/// request without one from its query string, where the document is form-encoded.
+/// Each is `None` where the request sends no string. A persisted query sends no
+/// document.
+#[must_use]
+pub fn graphql(request: &HttpRequest) -> (Option<String>, Option<String>) {
+    if let Some(fields) = json_fields(request) {
+        let text = |name: &str| fields.get(name)?.as_str().map(str::to_owned);
+        return (text("operationName"), text("query"));
+    }
+    // The name is decoded as a query condition decodes it, so the index's row selects it.
+    let named = (query_pairs(&request.url).into_iter())
+        .find_map(|(name, value)| (name == "operationName").then_some(value));
+    let document = raw_query(&request.url)
+        .find(|(name, _)| percent_decode(name) == "query")
+        .map(|(_, value)| percent_decode(&value.replace('+', " ")));
+    (named, document)
 }
 
 /// A value as an endpoint's condition or scope writes it: a space, `#`, `?` or `&` would
@@ -432,6 +460,42 @@ mod tests {
                 "{endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn a_graphql_request_sends_its_document_in_the_body_or_the_query_string() {
+        let request = |url: &str, body: Option<&str>| HttpRequest {
+            method: if body.is_some() { "POST" } else { "GET" }.into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: body.map(|text| Body::Text(text.into())),
+        };
+        let sent = |url, body| graphql(&request(url, body));
+        let owned = |name: &str, document: &str| (Some(name.into()), Some(document.into()));
+        assert_eq!(
+            sent(
+                "/graphql",
+                Some(r#"{"operationName": "GetCart", "query": "query GetCart { cart }"}"#)
+            ),
+            owned("GetCart", "query GetCart { cart }")
+        );
+        // A form-encoded `+` is a space; `%2B` is a plus.
+        assert_eq!(
+            sent(
+                "/graphql?query=query+Search%28%24q%3A+String%29+%7B+s%28q%3A%22a%2Bb%22%29+%7D&operationName=Search",
+                None
+            ),
+            owned("Search", r#"query Search($q: String) { s(q:"a+b") }"#)
+        );
+        // A persisted query sends no document, and `null` names no operation.
+        let persisted =
+            r#"{"operationName": null, "extensions": {"persistedQuery": {"sha256Hash": "ab"}}}"#;
+        assert_eq!(sent("/graphql", Some(persisted)), (None, None));
+        // A JSON body is what the request sends, whatever its query string holds.
+        assert_eq!(
+            sent("/graphql?operationName=Q&query=%7Bx%7D", Some("{}")),
+            (None, None)
+        );
     }
 
     #[test]

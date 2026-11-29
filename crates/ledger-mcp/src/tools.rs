@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use ledger_checkers::rerun::{Build, Outcome, rerun};
 use ledger_checkers::{
-    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, check_claim, checker_of, covered, endpoint_of,
-    endpoints_of, har_exchanges, is_about, socket_is_about,
+    CHECKERS, CheckError, MAX_PARSED_EVIDENCE, capture_for, check_claim, checker_of, covered,
+    endpoint_of, endpoints_of, har_exchanges, is_about, socket_is_about,
 };
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
@@ -516,6 +516,12 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 /// As [`propose`].
 pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> {
     let mut about = Vec::new();
+    // The operation of a GraphQL claim, and how many captures name it with no document.
+    let operation = match &claim.kind {
+        ClaimKind::GraphqlOperation(c) => Some(c.operation.clone()),
+        _ => None,
+    };
+    let bare = std::cell::Cell::new(0);
     if let ClaimKind::MessageSchema(_) = &claim.kind {
         // Sockets are few and not indexed: each is read.
         let sockets: Vec<EvidenceId> = (store.snapshot().ledger)
@@ -534,7 +540,14 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         let ledger = &store.snapshot().ledger;
         let mut seen = BTreeSet::new();
         for endpoint in endpoints_of(&claim.kind).filter_map(|e| Endpoint::parse(e).ok()) {
-            let found = captures_where(store, ledger, &endpoint, |e| is_about(&claim.kind, e))?;
+            let keep = |e: &HttpExchange| {
+                let about = is_about(&claim.kind, e);
+                if !about && operation.is_some() && traffic::graphql(&e.request).1.is_none() {
+                    bare.set(bare.get() + 1);
+                }
+                about
+            };
+            let found = captures_where(store, ledger, &endpoint, Some(&claim.kind), keep)?;
             about.extend(found.into_iter().filter(|id| seen.insert(id.clone())));
         }
     }
@@ -558,6 +571,18 @@ pub fn propose_on_all(store: &Store, claim: Claim) -> Result<String, Rejection> 
         out.push_str("\nno session in this ledger recorded the captures this claim is about, so the order they were sent in is unknown: add the session they were captured in with add_evidence kind=session");
     } else if recorded == 0 {
         out.push_str("\nno session in this ledger recorded what sent the captures this claim is about: add the session they were captured in with add_evidence kind=session");
+    }
+    let bare = bare.get();
+    if let (Some(operation), 1..) = (operation, bare) {
+        let (captures, name, carry, are) = if bare == 1 {
+            ("capture", "names", "carries", "it is")
+        } else {
+            ("captures", "name", "carry", "they are")
+        };
+        let _ = write!(
+            out,
+            "\n{bare} {captures} that {name} `{operation}` {carry} no document, as a persisted query does, so {are} not about this claim; claim bodies and responses with request_body_schema and response_schema"
+        );
     }
     Ok(out)
 }
@@ -615,18 +640,24 @@ fn sent_from_evidence(
 }
 
 /// The ids of the indexed captures of `endpoint` that `keep` keeps, in id order. The
-/// index rules out what it can; the rest is read from the store.
+/// index rules out what it can, for `claim` when one is given; the rest is read from
+/// the store.
 fn captures_where(
     store: &Store,
     ledger: &Ledger,
     endpoint: &Endpoint<'_>,
+    claim: Option<&ClaimKind>,
     keep: impl Fn(&HttpExchange) -> bool,
 ) -> Result<Vec<String>, Rejection> {
     let (mut found, mut cursor) = (Vec::new(), None::<String>);
     loop {
         let chunk = store.http_evidence(cursor.as_deref(), 500)?;
         for (id, line) in &chunk {
-            let capture = capture_for(store, ledger, endpoint, id, line)?;
+            let read = || stored_exchange(store, ledger, id);
+            let capture = match claim {
+                Some(claim) => capture_for(claim, endpoint, line, read)?,
+                None => line.for_endpoint(endpoint, read)?,
+            };
             if capture.is_some_and(|exchange| keep(&exchange)) {
                 found.push(id.clone());
             }
@@ -636,19 +667,6 @@ fn captures_where(
             _ => return Ok(found),
         }
     }
-}
-
-/// An indexed capture as `endpoint` needs it to say whether the capture belongs to it:
-/// what the index holds, or, for an endpoint that reads the body, the stored capture
-/// itself. `None` when the request line already rules it out.
-fn capture_for(
-    store: &Store,
-    ledger: &Ledger,
-    endpoint: &Endpoint<'_>,
-    id: &str,
-    indexed: &Indexed,
-) -> Result<Option<HttpExchange>, Rejection> {
-    indexed.for_endpoint(endpoint, || stored_exchange(store, ledger, id))
 }
 
 /// The stored capture `id`, read and parsed.
@@ -1632,7 +1650,7 @@ fn captures_of(
     let more = 'scan: loop {
         let chunk = store.http_evidence(cursor.as_deref(), 500)?;
         for (id, line) in &chunk {
-            let capture = capture_for(store, ledger, &parsed, id, line)?;
+            let capture = line.for_endpoint(&parsed, || stored_exchange(store, ledger, id))?;
             if !capture.is_some_and(|exchange| parsed.matches(&exchange)) {
                 continue;
             }
@@ -1707,7 +1725,7 @@ fn traced(
             "Write the subject as an endpoint and ask again.",
         )
     })?;
-    let found = captures_where(store, ledger, &endpoint, |e| endpoint.matches(e))?;
+    let found = captures_where(store, ledger, &endpoint, None, |e| endpoint.matches(e))?;
     let title = format!("`{}`", cut(subject, SHOWN_ENDPOINT));
     Ok((found.into_iter().collect(), title))
 }
@@ -3176,6 +3194,52 @@ mod tests {
             Verdict::Held { runs, .. } => Some(runs.get()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn an_operation_claim_on_all_captures_says_which_carry_no_document() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let post = |body: rmcp::serde_json::Value| {
+            rmcp::serde_json::json!({
+                "request": {"method": "POST", "url": "https://api.shop.example/graphql", "headers": [], "postData": {"text": body.to_string()}},
+                "response": {"status": 200, "headers": [], "content": {"text": "{}"}},
+            })
+        };
+        let persisted =
+            rmcp::serde_json::json!({"persistedQuery": {"version": 1, "sha256Hash": "ab12"}});
+        let har = rmcp::serde_json::json!({"log": {"entries": [
+            post(rmcp::serde_json::json!({"operationName": "GetCart", "query": "query GetCart { cart { sku } }"})),
+            post(rmcp::serde_json::json!({"operationName": "GetCart", "extensions": persisted})),
+            post(rmcp::serde_json::json!({"operationName": "AddItem", "query": "mutation AddItem { add }"})),
+        ]}});
+        let file = dir.path().join("graphql.har");
+        std::fs::write(&file, har.to_string())?;
+        let path = file.to_str().ok_or("path")?;
+        add_evidence(&store, EvidenceKind::HttpExchange, path).map_err(|r| r.to_string())?;
+        let claim = |operation_type| Claim {
+            kind: ClaimKind::GraphqlOperation(ledger_core::GraphqlOperation {
+                endpoint: "POST api.shop.example/graphql".into(),
+                operation: "GetCart".into(),
+                operation_type,
+                fields: ["cart".to_owned()].into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let true_one = propose_on_all(&store, claim(ledger_core::OperationType::Query))
+            .map_err(|r| r.to_string())?;
+        assert_eq!(held_on(&store, &true_one), Some(1), "{true_one}");
+        assert!(
+            true_one.contains("1 capture that names `GetCart` carries no document, as a persisted query does, so it is not about this claim"),
+            "{true_one}"
+        );
+        let wrong = propose_on_all(&store, claim(ledger_core::OperationType::Mutation))
+            .map_err(|r| r.to_string())?;
+        assert!(
+            wrong.contains("refuted by") && wrong.contains("`GetCart` is a query"),
+            "{wrong}"
+        );
+        Ok(())
     }
 
     #[test]

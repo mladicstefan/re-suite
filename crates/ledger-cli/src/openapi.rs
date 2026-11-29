@@ -24,6 +24,7 @@ enum Left {
     Method,
     Template,
     Host,
+    Graphql,
 }
 
 impl Left {
@@ -49,6 +50,7 @@ impl Left {
             Self::Host => {
                 "an endpoint on another host has the same path and method, and OpenAPI keeps one operation for both"
             }
+            Self::Graphql => "a GraphQL operation's document is nothing OpenAPI states",
         }
     }
 }
@@ -127,6 +129,9 @@ fn member(schema: &Value, mark: &Value) -> Value {
 
 /// Where a held claim goes in the document, or why it cannot go in.
 fn place(kind: &ClaimKind, mark: Value) -> Result<Placed, Left> {
+    if let ClaimKind::GraphqlOperation(_) = kind {
+        return Err(Left::Graphql);
+    }
     let written = endpoint_of(kind).ok_or(Left::Template)?;
     let endpoint = Endpoint::parse(written).map_err(|_| Left::Template)?;
     let (method, host, path, conditions) = endpoint.parts();
@@ -738,6 +743,27 @@ mod tests {
             "properties": {"operationName": {"const": "GetCart"}, "extensions": query},
         });
         assert_eq!(*only, want, "{schema}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_graphql_operation_is_left_out_and_counted() -> TestResult {
+        let operation = ClaimKind::GraphqlOperation(ledger_core::GraphqlOperation {
+            endpoint: "POST api.shop.example/graphql".into(),
+            operation: "GetCart".into(),
+            operation_type: ledger_core::OperationType::Query,
+            fields: ["cart".to_owned()].into(),
+        });
+        let export = export(&ledger(&[(operation, Fate::Held(2))])?, 1);
+        assert_eq!((export.statements, export.left_out), (0, 1));
+        let description = export.document["info"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            description
+                .contains("1 because a GraphQL operation's document is nothing OpenAPI states"),
+            "{description}"
+        );
         Ok(())
     }
 

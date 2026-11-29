@@ -118,6 +118,7 @@ fn claim_subject(kind: &ClaimKind) -> &str {
         ClaimKind::MessageSchema(c) => &c.endpoint,
         ClaimKind::SentFrom(c) => &c.endpoint,
         ClaimKind::FlowsFrom(c) => &c.endpoint,
+        ClaimKind::GraphqlOperation(c) => &c.endpoint,
     }
 }
 
@@ -198,6 +199,7 @@ fn with_endpoint(kind: &ClaimKind, endpoint: String) -> Option<ClaimKind> {
         ClaimKind::ResponseSchema(c) => c.endpoint = endpoint,
         ClaimKind::ResponseHeader(c) => c.endpoint = endpoint,
         ClaimKind::StatusSet(c) => c.endpoint = endpoint,
+        ClaimKind::GraphqlOperation(c) => c.endpoint = endpoint,
         _ => return None,
     }
     Some(kind)
@@ -402,6 +404,68 @@ mod tests {
                 is: Some(FieldKind::Bytes(hex::encode(magic))),
             }],
         })
+    }
+
+    #[test]
+    fn a_held_graphql_operation_reruns_on_the_documents_of_the_new_build() -> Result<(), CoreError>
+    {
+        let operation = |endpoint: &str, name: &str| {
+            ClaimKind::GraphqlOperation(ledger_core::GraphqlOperation {
+                endpoint: endpoint.into(),
+                operation: name.into(),
+                operation_type: ledger_core::OperationType::Query,
+                fields: ["cart".to_owned()].into(),
+            })
+        };
+        let mut ledger = Ledger::default();
+        let cart = file(
+            &mut ledger,
+            operation("POST shop.example/graphql", "GetCart"),
+            true,
+        )?;
+        let menu = file(
+            &mut ledger,
+            operation("POST shop.example/graphql", "GetMenu"),
+            true,
+        )?;
+        let moved = file(
+            &mut ledger,
+            operation("POST shop.example/api/graphql", "GetUser"),
+            true,
+        )?;
+        let post = |path: &str, name: &str, document: &str| HttpExchange {
+            request: HttpRequest {
+                method: "POST".into(),
+                url: format!("https://shop.example{path}"),
+                headers: vec![],
+                body: Some(ledger_core::Body::Text(
+                    serde_json::json!({"operationName": name, "query": document}).to_string(),
+                )),
+            },
+            response: None,
+        };
+        let mut build = Build::default();
+        build.add_exchanges([
+            post("/graphql", "GetCart", "query GetCart { cart { id } }"),
+            post("/graphql", "GetMenu", "query GetMenu { menu { id } }"),
+            post("/v2/graphql", "GetUser", "query GetUser { cart { id } }"),
+        ]);
+        let rows = rerun(&ledger, &build, Duration::from_secs(5));
+        let outcome = |id: &ClaimId| rows.iter().find(|r| r.id == id).map(|r| r.outcome.clone());
+        assert_eq!(outcome(&cart), Some(Outcome::Holds { runs: 1 }));
+        assert!(
+            matches!(outcome(&menu), Some(Outcome::Failed { detail, .. }) if detail == "`GetMenu` selects `menu` at the root"),
+            "{:?}",
+            outcome(&menu)
+        );
+        assert_eq!(
+            outcome(&moved),
+            Some(Outcome::Moved {
+                to: "it holds for `POST shop.example/v2/graphql`".into(),
+                runs: 1
+            })
+        );
+        Ok(())
     }
 
     #[test]

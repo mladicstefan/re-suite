@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 base64 = "0.23.1"
+graphql-parser = "0.4.1"
 hex = "0.4.3"
 hmac = "0.13.0"
 jsonschema = { version = "0.63.1", default-features = false }

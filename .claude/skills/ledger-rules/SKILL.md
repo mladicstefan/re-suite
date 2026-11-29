@@ -73,13 +73,21 @@ Every new `ClaimKind` variant needs all four, in the same change:
 - `ledger_checkers::is_about`, through `Endpoint::mismatch`, decides it: the
   endpoint's request line, its scope (`type=`, `body.name=value`, `body.a.b=value`
   for a field inside objects) and the statuses
-  the claim covers. Checks, `all_captures` and `ask` all go through it. The store's
+  the claim covers; for `graphql_operation`, also that the request names the operation
+  and carries a document. Checks, `all_captures` and `ask` all go through it. The store's
   index may rule a capture out by what it holds (its request line, and the operation
-  it names against a body condition on the same field); where the scope reads more
-  than the index holds, the capture itself is read. Never decide it a second way.
+  it names against a body condition on the same field or an operation claim's name),
+  in one place, `ledger_checkers::capture_for`, which `covered` and the server's
+  `captures_where` share; where the claim reads more than the index holds, the capture
+  itself is read. Never decide it a second way.
 - The index writes the operation a request names as the endpoint that selects it
   (`traffic::operation`), and `ask about=uncovered` gives each operation a row.
   Whatever it writes there must select the captures it was read from.
+- A GraphQL document is untrusted: the checker reads at most `MAX_DOCUMENT` bytes and
+  graphql-parser's 50 nested brackets, and does not hand it a block string with
+  whitespace outside ASCII, on which graphql-parser 0.4.1 panics. It parses behind
+  `catch_unwind`, so a panic on another input counts as not read too. A document it
+  does not read makes a check inconclusive, never held or refuted.
 - A change to the endpoint grammar keeps every endpoint that parsed before
   reading as it did (`endpoints_written_before_scopes_read_as_they_did`).
 - A message claim (`message_schema`) is about sockets, not exchanges:

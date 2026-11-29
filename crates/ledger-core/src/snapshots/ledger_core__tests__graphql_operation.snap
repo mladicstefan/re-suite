@@ -1,0 +1,5 @@
+---
+source: crates/ledger-core/src/lib.rs
+expression: "operation(\"AddToCart\", &[\"cart\", \"addToCart\"]).sentence()"
+---
+`POST api.shop.example/graphql` requests that name operation `AddToCart` carry a document in which it is a mutation selecting exactly `addToCart`, `cart` at the root.
