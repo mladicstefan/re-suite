@@ -467,7 +467,7 @@ Two pieces every playbook stands on:
 
 The playbooks:
 
-- [ ] **1. Capture a session.** A person at a terminal approves the hosts.
+- [x] **1. Capture a session.** A person at a terminal approves the hosts.
       Chromium is driven over the DevTools Protocol with its cache off;
       mitmproxy serves clients that are not browsers. The result is a
       session: exchanges in order, the script and line that started each,
@@ -481,9 +481,13 @@ The playbooks:
       kept as a script, bodies over 8 MiB and decoded bodies over it are not
       kept, and Ctrl-C ends it. Its session says it records no call stacks
       (`no_stacks`, absent in a browser's, whose ids stay), so a trace says so
-      and a `sent_from` check counts its requests neither way. Open: a real
-      capture, browser or proxy; the proxy records no stacks and no WebSocket
-      messages, and sees nothing behind certificate pinning
+      and a `sent_from` check counts its requests neither way.
+      First real capture, by the owner of a site built with Next.js: 24
+      exchanges, 15 scripts and one WebAssembly module, with one host nobody
+      approved refused and listed. Every script was recovered, the module was
+      read, and a request was traced to its module. Open: a real capture
+      through the proxy, which records no stacks and no WebSocket messages,
+      and sees nothing behind certificate pinning
 - [ ] **2. Fingerprint the stack.** Offline, on a session: frameworks,
       servers, CDNs and bot walls from headers, cookies, HTML and script
       addresses, and libraries with versions from script contents. A
@@ -492,7 +496,9 @@ The playbooks:
       Built: the Wappalyzer rules on a session (`fingerprint`, `technology_facts`),
       `uses_technology`, and a reply that stops the agent at a security service,
       tested on a hand-written session. Open: libraries from script contents;
-      retire.js found none in bundled code in the trial. A repeated run starts no
+      retire.js found none in bundled code in the trial. On the first real
+      capture the rules named the server and missed the framework and a 3D
+      library whose revision the recovered code states. A repeated run starts no
       run, but each new server asks the tool its version once
 - [x] **3. Recover source from minified JavaScript.** A captured source
       map first; otherwise unbundle and unminify, with library code set
