@@ -17,6 +17,7 @@ add_evidence kind=technology_facts tool=fingerprint inputs=["<session id>"]
 ```
 
 The session id is on the `evidence` line of the reply to `add_evidence kind=session`.
+`ask about=evidence` with no subject lists the sessions the ledger holds and their ids.
 A session is read once per version of the tool; asking again returns the same facts.
 
 ## What comes back

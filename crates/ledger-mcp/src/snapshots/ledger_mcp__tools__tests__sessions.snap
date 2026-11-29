@@ -1,0 +1,24 @@
+---
+source: crates/ledger-mcp/src/tools.rs
+expression: log
+---
+an empty ledger
+seq 0
+no session in this ledger: a person captures one with `ledger-capture web` or `ledger-capture proxy`, then add_evidence kind=session path=<capture file> imports it
+
+two sessions
+seq 12
+sessions 2, in the order they were imported
+session f04de3461992  chromium 158.0  exchanges 3, scripts 1, sockets 0, WebAssembly modules 1  approved shop.example
+session 4ff5d947ddf7  chromium 158.0  exchanges 2, scripts 1, sockets 2, WebAssembly modules 0  approved chat.example
+end
+next: ask about=evidence subject=<session id> for a session's scripts, modules and sockets, or subject=<endpoint>, such as `GET api.example.com/users/{id}`, for an endpoint's captures
+
+after the last row
+seq 12
+sessions 2, in the order they were imported
+end
+next: ask about=evidence subject=<session id> for a session's scripts, modules and sockets, or subject=<endpoint>, such as `GET api.example.com/users/{id}`, for an endpoint's captures
+
+a subject that is neither an id nor an endpoint
+REJECTED endpoint_malformed [session]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again, or leave it out to list the sessions and their ids.

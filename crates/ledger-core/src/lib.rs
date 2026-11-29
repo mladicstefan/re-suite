@@ -2380,7 +2380,8 @@ pub struct Ledger {
     /// Proposal order. A premise is always proposed before its dependents
     /// (content-addressed), so this is also a dependency order.
     entries: Vec<Entry>,
-    evidence: BTreeMap<EvidenceId, EvidenceKind>,
+    /// Each piece of evidence, its kind and its place in the order it was added.
+    evidence: BTreeMap<EvidenceId, (EvidenceKind, usize)>,
     /// The checkers whose verdicts count, as the log last listed them.
     checkers: BTreeMap<String, u32>,
     /// The first run that made each piece of evidence an outside tool printed.
@@ -2399,7 +2400,9 @@ impl Ledger {
             Event::Proposed { claim } => self.enter(claim.0, None)?,
             Event::Lapsed { claim, reason } => self.enter(claim, Some(reason))?,
             Event::EvidenceAdded { id, kind } => {
-                self.evidence.insert(id, kind);
+                // Added again, it keeps its first place and takes the kind it is given.
+                let at = self.evidence.len();
+                self.evidence.entry(id).or_insert((kind, at)).0 = kind;
             }
             Event::Checked {
                 claim,
@@ -2529,12 +2532,22 @@ impl Ledger {
 
     #[must_use]
     pub fn evidence_kind(&self, id: &EvidenceId) -> Option<EvidenceKind> {
-        self.evidence.get(id).copied()
+        self.evidence.get(id).map(|(kind, _)| *kind)
     }
 
     /// Every piece of evidence of one kind, in id order.
     pub fn evidence_of(&self, kind: EvidenceKind) -> impl Iterator<Item = &EvidenceId> {
-        (self.evidence.iter()).filter_map(move |(id, stored)| (*stored == kind).then_some(id))
+        (self.evidence.iter()).filter_map(move |(id, (stored, _))| (*stored == kind).then_some(id))
+    }
+
+    /// Every piece of evidence of one kind, in the order it was added.
+    #[must_use]
+    pub fn evidence_added(&self, kind: EvidenceKind) -> Vec<&EvidenceId> {
+        let mut added: Vec<(usize, &EvidenceId)> = (self.evidence.iter())
+            .filter_map(|(id, &(stored, at))| (stored == kind).then_some((at, id)))
+            .collect();
+        added.sort_unstable();
+        added.into_iter().map(|(_, id)| id).collect()
     }
 
     /// The evidence a claim's checks read, check by check, oldest first.
@@ -3466,6 +3479,29 @@ mod tests {
         assert!(!json.contains("\"is\""), "{json}");
         let old = r#"{"kind":"memory_layout","type_name":"Player","size":32,"fields":[{"name":"hp","offset":0,"len":4},{"name":"pos","offset":8,"len":12}],"premises":[]}"#;
         assert_eq!(json, old);
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_is_listed_in_the_order_it_was_added() -> Result<(), CoreError> {
+        let mut l = Ledger::default();
+        let ids = [b"c", b"a", b"b"].map(|bytes| EvidenceId::of(bytes));
+        for (id, kind) in [
+            (&ids[0], EvidenceKind::Session),
+            (&ids[1], EvidenceKind::Artifact),
+            (&ids[2], EvidenceKind::Session),
+            (&ids[0], EvidenceKind::Session),
+        ] {
+            l.apply(Event::EvidenceAdded {
+                id: id.clone(),
+                kind,
+            })?;
+        }
+        let added = l.evidence_added(EvidenceKind::Session);
+        assert_eq!(added, [&ids[0], &ids[2]]);
+        // The ids sort the other way, so the two orders are told apart.
+        let by_id: Vec<&EvidenceId> = l.evidence_of(EvidenceKind::Session).collect();
+        assert_eq!(by_id, [&ids[2], &ids[0]]);
         Ok(())
     }
 

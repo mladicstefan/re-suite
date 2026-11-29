@@ -699,9 +699,9 @@ pub enum About {
     OnHold,
     /// What would be put on hold if a claim failed: needs `claim`.
     Affected,
-    /// Which captures belong to an endpoint: needs `subject`, written as an
-    /// endpoint such as `GET api.example.com/users/{id}`. With a session's id as
-    /// `subject`, its scripts and sockets; with a socket's id, its messages summed up.
+    /// Without `subject`, the sessions this ledger holds and their ids. With an
+    /// endpoint such as `GET api.example.com/users/{id}`, its captures; with a
+    /// session's id, its scripts and sockets; with a socket's id, its messages summed up.
     Evidence,
     /// Which playbooks apply to what this ledger holds; with `subject`, the text of
     /// the playbook of that id.
@@ -744,14 +744,6 @@ pub fn ask(
 ) -> Result<String, Rejection> {
     let snapshot = store.snapshot();
     let ledger = &snapshot.ledger;
-    if let About::Evidence = about {
-        let subject = subject.ok_or_else(|| needs("evidence", "subject"))?;
-        // An endpoint always has a space after its method; an id is hex alone.
-        if subject.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return scripts_of(store, &snapshot, subject, after);
-        }
-        return captures_of(store, &snapshot, subject, after);
-    }
     let wanted: Filter<'_> = match about {
         About::All => Box::new(|_, _, _| true),
         About::Claim => {
@@ -762,7 +754,16 @@ pub fn ask(
             let subject = subject.ok_or_else(|| needs("subject", "subject"))?;
             Box::new(move |_, claim, _| claim.subject() == subject)
         }
-        About::Evidence => return Err(needs("evidence", "subject")),
+        // An endpoint always has a space after its method; an id is hex alone.
+        About::Evidence => {
+            return match subject {
+                None => sessions(store, &snapshot, after),
+                Some(id) if id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    scripts_of(store, &snapshot, id, after)
+                }
+                Some(endpoint) => captures_of(store, &snapshot, endpoint, after),
+            };
+        }
         About::Playbooks => {
             let answer = playbooks::answer(store, ledger, subject)?;
             return Ok(stamp(&snapshot, &answer));
@@ -1636,7 +1637,7 @@ fn captures_of(
             "endpoint_malformed",
             endpoint,
             format!("{why}."),
-            "Write the subject as an endpoint and ask again.",
+            "Write the subject as an endpoint and ask again, or leave it out to list the sessions and their ids.",
         )
     })?;
     let ledger = &snapshot.ledger;
@@ -2501,6 +2502,38 @@ fn addresses<'a>(all: impl ExactSizeIterator<Item = &'a str>) -> String {
         0 => first.to_owned(),
         more => format!("{first} and {more} more addresses"),
     }
+}
+
+/// One page of the sessions this ledger holds, in the order they were imported: for each,
+/// the tool that captured it, what it holds and the hosts the person approved.
+fn sessions(store: &Store, snapshot: &Snapshot, after: Option<&str>) -> Result<String, Rejection> {
+    let held = snapshot.ledger.evidence_added(EvidenceKind::Session);
+    if held.is_empty() {
+        let none = "no session in this ledger: a person captures one with `ledger-capture web` or `ledger-capture proxy`, then add_evidence kind=session path=<capture file> imports it";
+        return Ok(stamp(snapshot, none));
+    }
+    let mut rows = Vec::with_capacity(held.len());
+    for id in &held {
+        let record = session(store, id)?;
+        let header = record.header();
+        let approved: Vec<&str> = header.approved.iter().map(String::as_str).collect();
+        let text = format!(
+            "session {}  {} {}  exchanges {}, scripts {}, sockets {}, WebAssembly modules {}  approved {}",
+            short(id.as_str()),
+            header.tool.id,
+            header.tool.version,
+            record.exchanges().len(),
+            record.scripts().len(),
+            record.sockets().len(),
+            record.modules().len(),
+            cut(&approved.join(", "), SENTENCE),
+        );
+        rows.push((short(id.as_str()).to_owned(), text));
+    }
+    let mut out = format!("sessions {}, in the order they were imported\n", held.len());
+    out.push_str(&page_of(&rows, after)?);
+    out.push_str("next: ask about=evidence subject=<session id> for a session's scripts, modules and sockets, or subject=<endpoint>, such as `GET api.example.com/users/{id}`, for an endpoint's captures");
+    Ok(stamp(snapshot, &out))
 }
 
 /// One page of what the session `id` holds, one row per piece of evidence in id order:
@@ -4506,6 +4539,42 @@ mod tests {
         let mut sorted = rows.clone();
         sorted.sort_unstable_by_key(|row| row.split(' ').nth(1).map(str::to_owned));
         assert_eq!(lines, sorted, "{listed}");
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_subject_the_sessions_are_listed_in_the_order_they_were_imported() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("l.db"))?;
+        let mut log = String::new();
+        let mut say = |what: &str, result: Result<String, Rejection>| {
+            let text = result.unwrap_or_else(|r| format!("REJECTED {r}"));
+            let _ = write!(log, "{what}\n{text}\n\n");
+            text
+        };
+        let sessions = |after| ask(&store, About::Evidence, None, None, after);
+        say("an empty ledger", sessions(None));
+        let mut imported = Vec::new();
+        let chat = include_str!("../tests/fixtures/chat.session");
+        for (name, text) in [("priced.session", PRICED), ("chat.session", chat)] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text)?;
+            let added = add_evidence(&store, EvidenceKind::Session, file.to_str().ok_or("path")?);
+            imported.push(named(&store, &added.map_err(|r| r.to_string())?)?);
+        }
+        // The ids sort the other way, so the order imported is told from id order.
+        assert!(imported[0] > imported[1]);
+        let listed = say("two sessions", sessions(None));
+        let rows = (listed.lines()).filter_map(|l| l.strip_prefix("session "));
+        let ids: Vec<&str> = rows.filter_map(|row| row.split(' ').next()).collect();
+        let wanted: Vec<&str> = imported.iter().map(|id| short(id.as_str())).collect();
+        assert_eq!(ids, wanted, "{listed}");
+        say("after the last row", sessions(Some(wanted[1])));
+        say(
+            "a subject that is neither an id nor an endpoint",
+            ask(&store, About::Evidence, None, Some("session"), None),
+        );
+        insta::assert_snapshot!("sessions", log);
         Ok(())
     }
 

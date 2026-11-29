@@ -38,7 +38,8 @@ seq 8
 nothing
 
 ask about=evidence, not an endpoint
-REJECTED endpoint_malformed [crates]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again.
+REJECTED endpoint_malformed [crates]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again, or leave it out to list the sessions and their ids.
 
 ask about=evidence, no subject
-REJECTED argument_missing [subject]: about=evidence needs `subject`. Next: Call ask again with that argument.
+seq 8
+no session in this ledger: a person captures one with `ledger-capture web` or `ledger-capture proxy`, then add_evidence kind=session path=<capture file> imports it

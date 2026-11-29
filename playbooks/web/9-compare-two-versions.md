@@ -18,9 +18,9 @@ ask about=changes subject="<older session id> <newer session id>"
 ```
 
 Give the older session first. The ledger cannot tell which is older: ask the person,
-or use the order you imported them in. The reply to `add_evidence kind=session` gives a
-session's id; importing the same file again gives it again and records nothing. Asked
-without a subject, the refusal lists the sessions the ledger holds.
+or use the order you imported them in. `ask about=evidence` with no subject lists the
+sessions in that order, with their ids. The reply to `add_evidence kind=session` gives a
+session's id too; importing the same file again gives it again and records nothing.
 
 ```
 changes from session ce9bf234bc75 to session dfbfdc80739b
