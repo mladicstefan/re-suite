@@ -30,12 +30,12 @@ const PAGE_LIMIT: Duration = Duration::from_secs(30);
 /// Longest the browser may take to answer a command the tool waits for.
 const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The largest request or response body kept. The browser keeps none larger.
-const MAX_BODY: usize = 8 << 20;
+pub(crate) const MAX_BODY: usize = 8 << 20;
 /// Calls kept per stack, counted from the innermost.
 const MAX_FRAMES: usize = 32;
 /// Bodies and sources stop being read once this much is held, so the file stays
 /// under what the ledger reads.
-const BUDGET: usize = Session::MAX_CAPTURE / 4 * 3;
+pub(crate) const BUDGET: usize = Session::MAX_CAPTURE / 4 * 3;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -54,7 +54,7 @@ pub struct Args {
     pub addresses: Vec<String>,
 }
 
-fn host(text: &str) -> Result<String, String> {
+pub(crate) fn host(text: &str) -> Result<String, String> {
     let host = text.to_ascii_lowercase();
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b".-:[]".contains(&b);
     if host.is_empty() || !host.bytes().all(allowed) {
@@ -154,7 +154,7 @@ pub fn capture(
     ))
 }
 
-fn list(hosts: &BTreeSet<String>) -> String {
+pub(crate) fn list(hosts: &BTreeSet<String>) -> String {
     hosts.iter().cloned().collect::<Vec<_>>().join(", ")
 }
 

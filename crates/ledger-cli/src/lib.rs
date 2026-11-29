@@ -1,9 +1,11 @@
-//! What `ledger-capture` takes for a person: the question every capture asks, and a
-//! browser session on hosts they approve (`web`). A library so that a test of the
-//! server can capture a page on loopback the way the person's tool does; the server
-//! itself never links it.
+//! What `ledger-capture` takes for a person: the question every capture asks, a
+//! browser session on hosts they approve (`web`), and another client's traffic through
+//! mitmproxy on such hosts (`proxy`). A library so that a test of the server can
+//! capture a page on loopback the way the person's tool does; the server itself never
+//! links it.
 
 mod browser;
+pub mod proxy;
 pub mod web;
 
 use anyhow::{bail, ensure};

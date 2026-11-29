@@ -111,6 +111,8 @@
           LEDGER_TOOL_RIZIN = "${pkgs.rizin}/bin/rizin";
           LEDGER_TOOL_FINGERPRINT = "${fingerprint}/bin/ledger-fingerprint";
           LEDGER_TOOL_CHROMIUM = "${pkgs.chromium}/bin/chromium";
+          # `ledger-capture proxy` starts it for a person, with tools/mitmproxy/capture.py.
+          LEDGER_TOOL_MITMPROXY = "${pkgs.mitmproxy}/bin/mitmdump";
           LEDGER_TOOL_WAKARU = "${wakaru}/bin/wakaru";
           LEDGER_TOOL_AST_GREP = "${pkgs.ast-grep}/bin/ast-grep";
           # No adapter yet; ledger-os's tests start each one confined and ask its version.
@@ -118,6 +120,8 @@
           LEDGER_TOOL_RETIRE = "${jsTools}/bin/retire";
           # ledger-cli's test runs it on the OpenAPI document it exports; nothing else starts it.
           LEDGER_TEST_OPENAPI = "${pkgs.python3Packages.openapi-spec-validator}/bin/openapi-spec-validator";
+          # ledger-capture's proxy test sends through the proxy with it, over HTTP and HTTPS.
+          LEDGER_TEST_CURL = "${pkgs.curl}/bin/curl";
           # The tests' stand-in for a tool: a shell from the store, the only place a confined tool sees.
           # Its loadable builtins (lib/bash: mkdir, ln) let a stand-in leave files and links.
           LEDGER_TEST_SH = "${pkgs.bash}/bin/sh";

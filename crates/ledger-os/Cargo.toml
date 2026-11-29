@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 memmap2 = "0.9.12"
+signal-hook = "0.4.6"
 tempfile = "3.27.0"
 
 [lints]

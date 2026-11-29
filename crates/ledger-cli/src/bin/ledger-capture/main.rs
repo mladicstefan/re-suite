@@ -1,6 +1,6 @@
 //! Captures what a person approves, as a file the ledger takes as evidence: memory of a
 //! running process with what they saw on screen (`memory`), or a browser session on
-//! hosts they name (`web`).
+//! hosts they name (`web`), or another client's traffic through a proxy (`proxy`).
 //!
 //! Only a person at a terminal can take a capture: the tool asks them to type a name
 //! before it reads or sends anything. The server and its agents cannot.
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, ensure};
 use clap::Parser;
-use ledger_cli::{gate, web};
+use ledger_cli::{gate, proxy, web};
 use ledger_core::{Capture, Observed};
 
 #[derive(Parser)]
@@ -21,6 +21,9 @@ enum Command {
     Memory(MemoryArgs),
     /// Load pages in Chromium, sending requests only to hosts you approve, and keep the session.
     Web(web::Args),
+    /// Run mitmproxy for a client that is not a browser page, passing on only connections
+    /// to hosts you approve, until Ctrl-C, and keep what was sent.
+    Proxy(proxy::Args),
 }
 
 #[derive(clap::Args)]
@@ -136,6 +139,13 @@ fn main() -> anyhow::Result<()> {
             &args,
             at_terminal.then_some(ask),
             std::env::var_os(web::CHROMIUM),
+        )?,
+        Command::Proxy(args) => proxy::capture(
+            &args,
+            at_terminal.then_some(ask),
+            std::env::var_os(proxy::MITMPROXY),
+            &std::sync::Arc::default(),
+            |ready| eprintln!("{}", ready.told()),
         )?,
     };
     println!("{told}");

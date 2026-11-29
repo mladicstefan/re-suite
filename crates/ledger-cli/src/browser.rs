@@ -46,7 +46,7 @@ pub enum Received {
 }
 
 /// The browser process, stopped when dropped.
-struct Process(Child);
+pub struct Process(pub Child);
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -153,17 +153,8 @@ fn flags(profile: &Path, approved: &BTreeSet<String>, headed: bool) -> Vec<OsStr
     // would not do, since it lets every port of a host through, and the protocol holds
     // no WebSocket for approval. A host written without a port is approved on 80 and 443.
     let rules: Vec<String> = (approved.iter())
-        .flat_map(|host| {
-            let name = hostname(host);
-            let ports = if name == host.as_str() {
-                vec![format!("{name}:80"), format!("{name}:443")]
-            } else {
-                vec![host.clone()]
-            };
-            ports
-                .into_iter()
-                .map(move |port| format!("MAP {port} {name}"))
-        })
+        .flat_map(|host| covered(host))
+        .map(|(name, port)| format!("MAP {name}:{port} {name}"))
         .chain([String::from("MAP * ~NOTFOUND")])
         .collect();
     let rules = rules.join(", ");
@@ -192,11 +183,14 @@ fn flags(profile: &Path, approved: &BTreeSet<String>, headed: bool) -> Vec<OsStr
         .collect()
 }
 
-/// A host without its port: `example.com` of `example.com:8443`, `[::1]` of `[::1]:80`.
-fn hostname(host: &str) -> &str {
-    match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
+/// The host-and-port pairs an approved host covers: the port it is written with, or 80
+/// and 443 when it names none. The browser's resolver and the proxy both go by this.
+/// `example.com:8443` covers one; `[::1]` covers two, and keeps its brackets.
+pub fn covered(host: &str) -> Vec<(&str, u16)> {
+    let named = host.rsplit_once(':');
+    match named.and_then(|(name, port)| Some((name, port.parse().ok()?))) {
+        Some(pair) => vec![pair],
+        None => vec![(host, 80), (host, 443)],
     }
 }
 
@@ -243,7 +237,7 @@ mod tests {
         assert!(flags.iter().any(|f| f == "--headless=new"));
         let headed = super::flags(Path::new("/tmp/p"), &approved, true);
         assert!(!headed.iter().any(|f| f == "--headless=new"));
-        assert_eq!(hostname("[::1]:80"), "[::1]");
-        assert_eq!(hostname("[::1]"), "[::1]");
+        assert_eq!(covered("[::1]:80"), [("[::1]", 80)]);
+        assert_eq!(covered("[::1]"), [("[::1]", 80), ("[::1]", 443)]);
     }
 }

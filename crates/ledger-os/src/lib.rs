@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// A whole file, mapped read-only into memory.
 #[derive(Debug)]
@@ -507,6 +508,15 @@ pub fn read_memory(_pid: u32, _address: u64, _len: usize) -> io::Result<Vec<u8>>
     Err(io::Error::new(io::ErrorKind::Unsupported, LINUX_ONLY))
 }
 
+/// From now on, Ctrl-C at the terminal sets `flag` instead of ending the process, so
+/// the process can end what it started and keep what it has.
+///
+/// # Errors
+/// The system does not let the process handle the interrupt.
+pub fn on_interrupt(flag: &Arc<AtomicBool>) -> io::Result<()> {
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(flag)).map(drop)
+}
+
 #[cfg(target_vendor = "apple")]
 pub const SQLITE_DURABLE: &str = "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;";
 #[cfg(not(target_vendor = "apple"))]
@@ -515,6 +525,15 @@ pub const SQLITE_DURABLE: &str = "";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_c_sets_the_flag_and_the_process_goes_on() -> io::Result<()> {
+        let flag = Arc::new(AtomicBool::new(false));
+        on_interrupt(&flag)?;
+        signal_hook::low_level::raise(signal_hook::consts::SIGINT)?;
+        assert!(flag.load(Ordering::SeqCst));
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
