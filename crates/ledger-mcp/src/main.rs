@@ -26,7 +26,10 @@ use tools::{About, Rejection, Source};
 #[serde(crate = "rmcp::serde")]
 struct ProposeArgs {
     /// Premises may be given as short ids.
-    claim: Claim,
+    // Listed as a claim and read by `tools::claim_of`, so that one that does not read is
+    // refused with a next step, as every other refusal is.
+    #[schemars(with = "Claim")]
+    claim: rmcp::serde_json::Value,
     /// Ids of evidence to replay the claim against right away.
     #[serde(default)]
     evidence: Vec<String>,
@@ -128,10 +131,11 @@ impl LedgerServer {
         Parameters(args): Parameters<ProposeArgs>,
     ) -> Result<String, ErrorData> {
         self.blocking("propose", move |store| {
+            let claim = tools::claim_of(args.claim)?;
             if args.all_captures {
-                tools::propose_on_all(store, args.claim, &args.evidence)
+                tools::propose_on_all(store, claim, &args.evidence)
             } else {
-                tools::propose(store, args.claim, &args.evidence)
+                tools::propose(store, claim, &args.evidence)
             }
         })
         .await

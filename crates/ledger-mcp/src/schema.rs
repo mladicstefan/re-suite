@@ -211,7 +211,8 @@ mod tests {
             let claim: Value = serde_json::from_str(text)?;
             let args = json!({"claim": claim});
             // What the server accepts, which the schema must let through.
-            serde_json::from_value::<crate::ProposeArgs>(args.clone())?;
+            let read = serde_json::from_value::<crate::ProposeArgs>(args.clone())?;
+            crate::tools::claim_of(read.claim).map_err(|r| r.to_string())?;
             fits.validate(&args).map_err(|e| format!("{text}: {e}"))?;
             filed.insert(claim["kind"].as_str().unwrap_or_default().to_owned());
             let mut kindless = claim;
@@ -230,6 +231,36 @@ mod tests {
             .map(|kind| kind.unwrap_or_default().to_owned())
             .collect();
         assert_eq!(filed, listed, "a claim of every kind the schema lists");
+        Ok(())
+    }
+
+    #[test]
+    fn a_claim_that_does_not_read_is_refused_with_a_next_step() -> TestResult {
+        let status =
+            json!({"kind": "status_set", "endpoint": "GET shop.example/", "statuses": [200]});
+        // As a model sent one in a trial: what goes beside the claim, inside it.
+        let nested =
+            json!({"claim": {"claim": status, "evidence": ["0123abcd"]}, "all_captures": true});
+        let mut kindless = status;
+        if let Some(claim) = kindless.as_object_mut() {
+            claim.remove("kind");
+        }
+        let mut refusals = Vec::new();
+        for args in [nested, json!({"claim": kindless})] {
+            let args = serde_json::from_value::<crate::ProposeArgs>(args)?;
+            let refused = crate::tools::claim_of(args.claim)
+                .err()
+                .ok_or("read as a claim")?;
+            assert_eq!(refused.code, "claim_malformed", "{refused}");
+            refusals.push(refused.to_string());
+        }
+        assert_eq!(
+            refusals,
+            [
+                "claim_malformed [claim]: missing field `kind`. Next: This claim holds another `claim`: give the claim itself as `claim`, an object with its `kind`, and put `evidence` and `all_captures` beside `claim`, not inside it.",
+                "claim_malformed [claim]: missing field `kind`. Next: A claim is an object with its `kind` and that kind's fields, as the propose schema lists them; `evidence` and `all_captures` go beside `claim`, not inside it.",
+            ]
+        );
         Ok(())
     }
 }

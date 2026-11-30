@@ -403,6 +403,23 @@ fn check(
     Ok(false)
 }
 
+/// The claim `propose` was given, read here and not by the protocol, so that one that
+/// does not read is refused with a next step.
+///
+/// # Errors
+/// It is not an object with the `kind` of a claim and that kind's fields.
+pub fn claim_of(given: rmcp::serde_json::Value) -> Result<Claim, Rejection> {
+    let nested = given.get("claim").is_some();
+    rmcp::serde_json::from_value(given).map_err(|e| {
+        let next = if nested {
+            "This claim holds another `claim`: give the claim itself as `claim`, an object with its `kind`, and put `evidence` and `all_captures` beside `claim`, not inside it."
+        } else {
+            "A claim is an object with its `kind` and that kind's fields, as the propose schema lists them; `evidence` and `all_captures` go beside `claim`, not inside it."
+        };
+        reject("claim_malformed", "claim", format!("{e}."), next)
+    })
+}
+
 /// Files a claim, and replays it against `evidence` if any is given.
 ///
 /// # Errors
