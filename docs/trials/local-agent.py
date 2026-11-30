@@ -7,8 +7,8 @@
 The model gets the ledger's five tools as the server lists them, and two more that
 only read: `read_source` and `search_source`, over the files the ledger lays out
 under <ledger.db>.sources. It has no shell and no network. The run ends when the
-model answers without a tool call, after --steps tool calls, or when it repeats one
-call with one answer five times.
+model answers without a tool call, after --steps tool calls (it is then asked once,
+with no tools, for its report), or when it repeats one call with one answer five times.
 
 Every step is appended to the log: the tokens the endpoint counted, each call and
 its answer. `local-agent.py --count <log.jsonl>...` prints the totals.
@@ -20,6 +20,8 @@ ANSWER_LIMIT = 6000   # characters of one tool answer the model is shown
 ROOM = 22000          # prompt tokens above which the oldest answers are dropped (--room)
 LINE = 300            # characters of one source line the model is shown
 GIVE_UP = 5           # times the same call may get the same answer before the run ends
+REPORT = ("The call limit is reached; no more tools. Answer now in two or three sentences, "
+          "with the ids a later step needs.")
 
 READERS = [
     {"name": "read_source", "description": "Read lines of a recovered source file under the ledger's "
@@ -70,8 +72,15 @@ class Ledger:
         return "\n".join(part.get("text", "") for part in message["result"]["content"])
 
     def inside(self, path):
-        """The path, if it is under the sources directory; the model reads nothing else."""
+        """The path, if it is under the sources directory; the model reads nothing else. A tree's
+        directory, named by its whole id, may be given by the short id the ledger prints."""
         full = os.path.realpath(os.path.join(self.sources, path or "."))
+        first, _, rest = os.path.relpath(full, self.sources).partition(os.sep)
+        if not os.path.exists(os.path.join(self.sources, first)) and os.path.isdir(self.sources):
+            trees = [name for name in os.listdir(self.sources)
+                     if name.startswith(first) and os.path.isdir(os.path.join(self.sources, name))]
+            if len(trees) == 1:
+                full = os.path.realpath(os.path.join(self.sources, trees[0], rest))
         return full if full == self.sources or full.startswith(self.sources + os.sep) else None
 
     def read(self, tool, args):
@@ -108,7 +117,7 @@ def typed(args, shape):
 
 
 def chat(url, messages, tools):
-    body = {"model": "local", "messages": messages, "tools": tools, "max_tokens": 8192}
+    body = {"model": "local", "messages": messages, "max_tokens": 8192, **({"tools": tools} if tools else {})}
     request = urllib.request.Request(url + "/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=1800) as reply:
@@ -134,16 +143,27 @@ def run(db, log_path, task, url, steps, room=ROOM):
         def note(**row):
             log.write(json.dumps(row) + "\n")
             log.flush()
-        note(task=task)
-        while True:
-            reply = chat(url, messages, tools)
+        def turn(offered):
+            reply = chat(url, messages, offered)
             message, usage = reply["choices"][0]["message"], reply.get("usage", {})
             note(usage=usage, said=message.get("content"), thought=message.get("reasoning_content"))
             wanted = message.get("tool_calls") or []
             messages.append({"role": "assistant", "content": message.get("content") or "",
                              **({"tool_calls": wanted} if wanted else {})})
-            if not wanted or calls >= steps:
+            return message, usage, wanted
+        note(task=task)
+        while True:
+            message, usage, wanted = turn(tools)
+            if not wanted:
                 return message.get("content") or ""
+            if calls >= steps:
+                # The endpoint refuses a history with a call left unanswered, so each gets a reply.
+                messages += [{"role": "tool", "tool_call_id": want.get("id", ""),
+                              "content": "not run: the call limit is reached"} for want in wanted]
+                messages.append({"role": "user", "content": REPORT})
+                if usage.get("prompt_tokens", 0) > room:
+                    make_room(messages)
+                return turn(None)[0].get("content") or ""
             for want in wanted:
                 calls += 1
                 name, text = want["function"]["name"], want["function"]["arguments"]
