@@ -2242,16 +2242,13 @@ mod tests {
         assert_eq!(again.map_err(|r| r.to_string())?, output);
         assert_eq!(store.snapshot().seq, seq, "the cached run logged an event");
         let listed = playbooks(None).map_err(|r| r.to_string())?;
-        assert!(!listed.contains("webassembly"), "{listed}");
+        assert!(
+            listed.contains("\nwebassembly  8c. "),
+            "facts claim nothing: {listed}"
+        );
 
         // A claim on the facts, with the session that says which module was at the address.
         let given = [&output, &session];
-        let held = proposed(
-            &store,
-            exported("total", Some("(i32, i32) -> (i32)")),
-            &given,
-        )?;
-        assert!(held.starts_with("held "), "{held}");
         let wrong = proposed(&store, exported("total", Some("(i32) -> (i32)")), &given)?;
         assert!(
             wrong.ends_with(
@@ -2259,6 +2256,19 @@ mod tests {
             ),
             "{wrong}"
         );
+        let listed = playbooks(None).map_err(|r| r.to_string())?;
+        assert!(
+            listed.contains("\nwebassembly  8c. "),
+            "a refuted claim covers nothing"
+        );
+        let held = proposed(
+            &store,
+            exported("total", Some("(i32, i32) -> (i32)")),
+            &given,
+        )?;
+        assert!(held.starts_with("held "), "{held}");
+        let listed = playbooks(None).map_err(|r| r.to_string())?;
+        assert!(!listed.contains("webassembly"), "{listed}");
         let missing = proposed(&store, exported("subtotal", None), &given)?;
         assert!(
             missing.ends_with(": the module exports no `subtotal`; nearest: `total`, a func `(i32, i32) -> (i32)`; `tax_rate`, a global `f32`; `discount`, a func `(f64) -> (f64)`"),
@@ -2272,6 +2282,38 @@ mod tests {
         );
         let listed = listed.map_err(|r| r.to_string())?;
         assert!(listed.contains(&row), "{listed}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_module_that_imports_and_exports_nothing_leaves_the_webassembly_playbook()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        // The smallest module, its magic number and version alone, in base64.
+        let (empty, bytes) = (b"\0asm\x01\0\0\0", "AGFzbQEAAAA=");
+        let header = r#"{"session": {"tool": {"id": "chromium", "version": "158.0"}, "approved": ["shop.example"]}}"#;
+        let module = format!(
+            r#"{{"module": {{"address": "https://shop.example/empty.wasm", "bytes": "{bytes}"}}}}"#
+        );
+        let file = dir.path().join("empty.session");
+        std::fs::write(&file, format!("{header}\n{module}"))?;
+        let store = Arc::new(Store::open(dir.path().join("l.db"))?);
+        let path = file.to_str().ok_or("path")?;
+        crate::tools::add_evidence(&store, EvidenceKind::Session, path)
+            .map_err(|r| r.to_string())?;
+        let listed = || {
+            let listed = crate::tools::ask(&store, About::Playbooks, None, None, None);
+            listed.map_err(|r| r.to_string())
+        };
+        assert!(listed()?.contains("\nwebassembly  8c. "), "no facts yet");
+        let inputs = BTreeSet::from([EvidenceId::of(empty)]);
+        let program = std::env::var_os(WASM_TOOLS.env);
+        let ran = derive_with(Arc::clone(&store), &WASM_TOOLS, program, inputs).await;
+        let output = ran.map_err(|r| r.to_string())?;
+        let facts = ModuleFacts::read(&store.evidence(&output)?.ok_or("not stored")?)?;
+        assert_eq!((facts.imports.len(), facts.exports.len()), (0, 0));
+        let after = listed()?;
+        assert!(!after.contains("webassembly"), "nothing to claim: {after}");
         Ok(())
     }
 

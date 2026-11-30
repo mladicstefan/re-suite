@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use ledger_core::{EvidenceId, EvidenceKind, HttpExchange, Ledger};
+use ledger_core::{ClaimKind, EvidenceId, EvidenceKind, HttpExchange, Ledger, ModuleFacts, Status};
 use ledger_store::Store;
 
 use crate::runner::{AST_GREP, FINGERPRINT, WAKARU};
@@ -97,8 +97,8 @@ static PLAYBOOKS: [Playbook; 11] = [
     Playbook {
         id: "webassembly",
         title: "8c. Read a WebAssembly module",
-        applies: holds_an_unread_module,
-        why: "a session holds a WebAssembly module that no facts were read from",
+        applies: holds_an_unclaimed_module,
+        why: "a session holds a WebAssembly module that no module_interface claim covers",
         text: include_str!("../../../playbooks/web/8c-webassembly.md"),
     },
 ];
@@ -218,13 +218,35 @@ fn holds_a_signed_in_request(store: &Store, ledger: &Ledger) -> bool {
     })
 }
 
-/// A session whose record does not read counts too: listing its modules says why.
-fn holds_an_unread_module(store: &Store, ledger: &Ledger) -> bool {
-    let read = made_from(ledger, EvidenceKind::ModuleFacts);
+/// Whether a session holds a WebAssembly module that no `module_interface` claim that is
+/// neither refuted nor withdrawn covers: none names its address as the checker reads
+/// one, without the query. A module whose facts show no import and no export has
+/// nothing to claim. A session whose record does not read counts too: listing its
+/// modules says why.
+fn holds_an_unclaimed_module(store: &Store, ledger: &Ledger) -> bool {
+    let standing = (ledger.claims().zip(ledger.statuses()))
+        .filter(|(_, (_, status))| !matches!(status, Status::Refuted | Status::Retracted));
+    let claimed: BTreeSet<&str> = standing
+        .filter_map(|((_, claim), _)| match &claim.kind {
+            ClaimKind::ModuleInterface(c) => Some(c.module.as_str()),
+            _ => None,
+        })
+        .collect();
+    let facts = made_from(ledger, EvidenceKind::ModuleFacts);
+    // Facts that do not read say nothing, so the module may still have something to claim.
+    let empty = |module: &EvidenceId| {
+        let stored = facts
+            .get(module)
+            .and_then(|f| store.evidence(f).ok().flatten());
+        let read = stored.and_then(|bytes| ModuleFacts::read(&bytes).ok());
+        read.is_some_and(|f| f.imports.is_empty() && f.exports.is_empty())
+    };
     ledger.evidence_of(EvidenceKind::Session).any(|id| {
         session(store, id).map_or(true, |record| {
-            let mut modules = record.modules().iter();
-            modules.any(|module| !read.contains_key(&module.bytes))
+            record.modules().iter().any(|module| {
+                let at = module.address.as_str().split(['?', '#']).next();
+                !at.is_some_and(|at| claimed.contains(at)) && !empty(&module.bytes)
+            })
         })
     })
 }

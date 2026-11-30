@@ -6,7 +6,9 @@ list of what it asks the page for (imports) and what it gives back (exports). Th
 playbook reads that list, files checked claims about it, and gives you the module's
 code in a readable form.
 
-**When it applies.** A session holds a WebAssembly module that no facts were read from.
+**When it applies.** A session holds a WebAssembly module that no `module_interface`
+claim covers yet. A refuted or withdrawn claim covers nothing. A module whose facts
+show no import and no export has nothing to claim, and does not count.
 
 **It is all offline.** The capture kept each module's bytes as the page compiled them;
 a proxy capture keeps each response served as `application/wasm`, which the client
