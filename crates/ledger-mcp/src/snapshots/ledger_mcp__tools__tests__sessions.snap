@@ -22,3 +22,9 @@ next: ask about=evidence subject=<session id> for a session's scripts, modules a
 
 a subject that is neither an id nor an endpoint
 REJECTED endpoint_malformed [session]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again, or leave it out to list the sessions and their ids.
+
+ask about=evidence subject=<a source tree>
+REJECTED evidence_not_a_session [a1adec334ae1]: about=evidence with an id lists a session's scripts, modules and sockets, or sums up a socket, and this is neither: it is `source_tree` evidence, made by wakaru 1.17.0 from evidence b2a32b30f7b6. Next: Give a session's or a socket's id, or an endpoint such as `GET api.example.com/users/{id}`.
+
+ask about=evidence subject=<a capture>
+REJECTED evidence_not_a_session [46c8abef3b11]: about=evidence with an id lists a session's scripts, modules and sockets, or sums up a socket, and this is neither: it is `http_exchange` evidence. Next: Give a session's or a socket's id, or an endpoint such as `GET api.example.com/users/{id}`.

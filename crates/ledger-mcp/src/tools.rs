@@ -753,6 +753,8 @@ pub fn ask(
 ) -> Result<String, Rejection> {
     let snapshot = store.snapshot();
     let ledger = &snapshot.ledger;
+    // An empty argument is a missing one: a model often fills every field it is shown.
+    let [claim, subject, after] = [claim, subject, after].map(|a| a.filter(|a| !a.is_empty()));
     let wanted: Filter<'_> = match about {
         About::All => Box::new(|_, _, _| true),
         About::Claim => {
@@ -1038,7 +1040,10 @@ fn two_sessions<'l>(
         if ledger.evidence_kind(id) == Some(EvidenceKind::Session) {
             return Ok(id);
         }
-        let message = "about=changes compares two sessions, and this is not one.";
+        let message = format!(
+            "about=changes compares two sessions, and this is not one: it is {}.",
+            what_is(ledger, id)
+        );
         let next = "Give the ids of two sessions, the older first.";
         Err(reject("evidence_not_a_session", text, message, next))
     };
@@ -2231,6 +2236,16 @@ fn derivation(ledger: &Ledger, id: &EvidenceId) -> Option<String> {
     ))
 }
 
+/// What the evidence `id` is, for a refusal that names it: its kind, and the run that
+/// made it if an outside tool did.
+fn what_is(ledger: &Ledger, id: &EvidenceId) -> String {
+    let kind = ledger.evidence_kind(id).map_or_default(kind_name);
+    match derivation(ledger, id) {
+        Some(made) => format!("`{kind}` evidence, {made}"),
+        None => format!("`{kind}` evidence"),
+    }
+}
+
 /// The reply to `add_evidence` for what a tool printed: its id, the run that made it
 /// and what it found: for binary facts how much was recovered, for technology facts
 /// what the rules read on each host.
@@ -2564,7 +2579,10 @@ fn scripts_of(
             return Err(reject(
                 "evidence_not_a_session",
                 id,
-                "about=evidence with an id lists a session's scripts, modules and sockets, or sums up a socket, and this is neither.",
+                format!(
+                    "about=evidence with an id lists a session's scripts, modules and sockets, or sums up a socket, and this is neither: it is {}.",
+                    what_is(ledger, session_id)
+                ),
                 "Give a session's or a socket's id, or an endpoint such as `GET api.example.com/users/{id}`.",
             ));
         }
@@ -4589,6 +4607,24 @@ mod tests {
             "a subject that is neither an id nor an endpoint",
             ask(&store, About::Evidence, None, Some("session"), None),
         );
+        let empty = ask(&store, About::Evidence, None, Some(""), None);
+        assert_eq!(
+            empty.map_err(|r| r.to_string())?,
+            listed,
+            "an empty subject"
+        );
+        // An id that is no session's says what it is, and which run made it.
+        let record = super::session(&store, &imported[0]).map_err(|r| r.to_string())?;
+        let script = &record.scripts().first().ok_or("no script")?.source;
+        let tree = recovered_by_hand(&store, script, &[("a.js", "a", 0..1)])?;
+        let capture = &record.exchanges()[0].exchange;
+        for (what, id) in [("a source tree", &tree), ("a capture", capture)] {
+            let id = short(id.as_str());
+            say(
+                &format!("ask about=evidence subject=<{what}>"),
+                ask(&store, About::Evidence, None, Some(id), None),
+            );
+        }
         insta::assert_snapshot!("sessions", log);
         Ok(())
     }

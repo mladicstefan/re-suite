@@ -4,6 +4,6 @@ expression: "refused.join(\"\\n\")"
 ---
 argument_missing [subject]: about=changes needs `subject`: two session ids, the older first. Sessions in this ledger: 5adc34608041, fd1f781025d0. Next: Call ask again with both ids, the one captured earlier first.
 argument_missing [subject]: about=changes needs `subject`: two session ids, the older first. Sessions in this ledger: 5adc34608041, fd1f781025d0. Next: Call ask again with both ids, the one captured earlier first.
-evidence_not_a_session [0188ee5ba070]: about=changes compares two sessions, and this is not one. Next: Give the ids of two sessions, the older first.
+evidence_not_a_session [0188ee5ba070]: about=changes compares two sessions, and this is not one: it is `http_exchange` evidence. Next: Give the ids of two sessions, the older first.
 evidence_unknown [ffff]: No evidence has this id. Next: Call add_evidence with the capture file first.
 row_unknown [only older GET nowhere.example/]: No row of the list has this key. Next: Give `after` what the `more:` line of the previous page gives, or ask again without it.
