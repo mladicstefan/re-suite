@@ -17,7 +17,7 @@ end
 next: no value of this request was seen in an earlier response; ask about another request, or tell the person the value comes from outside the session
 
 a session is not a request
-REJECTED evidence_not_an_exchange [ce1e29d397c5]: about=flows reads a request, and this is not an http_exchange. Next: Give a captured exchange's id: ask about=evidence subject=<endpoint> lists them.
+REJECTED evidence_not_an_exchange [ce1e29d397c5]: about=flows reads a request, and this is not one: it is `session` evidence. Next: Give a captured exchange's id: ask about=evidence subject=<endpoint> lists them.
 
 no subject
 REJECTED argument_missing [subject]: about=flows needs `subject`. Next: Call ask again with that argument.

@@ -1554,7 +1554,10 @@ fn flows_of(
     let ledger = &snapshot.ledger;
     let exchange_id = only(ledger.evidence_starting(id), id, unknown_evidence)?;
     if ledger.evidence_kind(exchange_id) != Some(EvidenceKind::HttpExchange) {
-        let message = "about=flows reads a request, and this is not an http_exchange.";
+        let message = format!(
+            "about=flows reads a request, and this is not one: it is {}.",
+            what_is(ledger, exchange_id)
+        );
         let next =
             "Give a captured exchange's id: ask about=evidence subject=<endpoint> lists them.";
         return Err(reject("evidence_not_an_exchange", id, message, next));
