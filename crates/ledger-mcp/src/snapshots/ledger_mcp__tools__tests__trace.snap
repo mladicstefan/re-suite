@@ -6,9 +6,10 @@ ask about=trace subject=GET shop.example/api/cart/{id}
 seq 12
 trace of `GET shop.example/api/cart/{id}`: 3 requests with 2 stacks
 named by no session: 1 of the 4 captures, so nothing recorded what sent them; add the session they were captured in with add_evidence kind=session
+tree 25d78e4f6ca7: files in <ledger>.sources/25d78e4f6ca7e70ab2a60238a5f3bb94477e1196935981a2243a68e8e997b960
 stack 1: 2 requests, first request 2 of session 611d109cd487
-  get  https://shop.example/app.js:1:24  src/cart.js in <ledger>.sources/25d78e4f6ca7e70ab2a60238a5f3bb94477e1196935981a2243a68e8e997b960/src/cart.js  `fetch("/api/cart/"+e)}function show(){ge…`
-  show  https://shop.example/app.js:1:62  src/show.js in <ledger>.sources/25d78e4f6ca7e70ab2a60238a5f3bb94477e1196935981a2243a68e8e997b960/src/show.js  `get(1)}`
+  get  https://shop.example/app.js:1:24  src/cart.js in 25d78e4f6ca7/src/cart.js  `fetch("/api/cart/"+e)}function show(){ge…`
+  show  https://shop.example/app.js:1:62  src/show.js in 25d78e4f6ca7/src/show.js  `get(1)}`
   (top level)  https://shop.example/app.js:2:1  in no module of tree 25d78e4f6ca7: code the tool kept out of every module, such as a bundler's runtime  `show();`
 stack 2: 1 request, first request 4 of session 611d109cd487
   send xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…  https://shop.example/vendor.js:1:3  no source tree yet: add_evidence kind=source_tree tool=wakaru inputs=["5bb70ca01f17"]  `post("/api/cart/"+n)`

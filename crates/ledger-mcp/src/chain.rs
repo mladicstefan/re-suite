@@ -179,7 +179,13 @@ async fn a_request_chromium_sent_is_traced_to_its_module_and_held_to_come_from_t
         "the two loads did not send one request each from the same calls:\n{trace}"
     );
     let files = ledger_os::absolute(&store.sources_dir().join(tree.as_str()))?;
-    let module = |name: &str| format!("{name} in {}", files.join(name).display());
+    // The tree's directory is given once, and each row names its file under it.
+    let line = format!(": files in {}", files.display());
+    let short = (trace.lines())
+        .find_map(|l| l.strip_prefix("tree ")?.strip_suffix(&*line))
+        .filter(|s| tree.as_str().starts_with(s))
+        .ok_or_else(|| format!("no line gives the tree's directory:\n{trace}"))?;
+    let module = |name: &str| format!("{name} in {short}/{name}");
     // The fetch is in module 318, called from module 907, which webpack's `r` runs
     // from outside every module once the entry asks for it.
     let placed: Vec<(&str, bool)> = calls(&trace)

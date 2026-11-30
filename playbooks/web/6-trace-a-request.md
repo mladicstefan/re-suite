@@ -24,11 +24,12 @@ capture, give its id instead: `ask about=evidence subject=<endpoint>` lists them
 
 ```
 trace of `GET api.shop.example/v1/cart/{id}`: 2 requests with 1 stack
+tree ab88aedbfec8: files in /home/you/ledger.db.sources/ab88aedbfec8…
 stack 1: 2 requests, first request 3 of session 841648c103ad
-  o  https://shop.example/static/js/main.js:1:101  module-318.js in /home/you/ledger.db.sources/<tree id>/module-318.js  `fetch(n+"/cart/"+e,{credentials:"include…`
-  s  https://shop.example/static/js/main.js:1:422  module-907.js in /home/you/ledger.db.sources/<tree id>/module-907.js  `(e);document.title=t.items.length+" item…`
+  o  https://shop.example/static/js/main.js:1:101  module-318.js in ab88aedbfec8/module-318.js  `fetch(n+"/cart/"+e,{credentials:"include…`
+  s  https://shop.example/static/js/main.js:1:422  module-907.js in ab88aedbfec8/module-907.js  `(e);document.title=t.items.length+" item…`
   r  https://shop.example/static/js/main.js:1:590  in no module of tree ab88aedbfec8: code the tool kept out of every module, such as a bundler's runtime  `(s,s.exports,r),s.exports}r.d=(e,t)=>{fo…`
-  (top level)  https://shop.example/static/js/main.js:1:937  entry.js in /home/you/ledger.db.sources/<tree id>/entry.js  `r(907)})();`
+  (top level)  https://shop.example/static/js/main.js:1:937  entry.js in ab88aedbfec8/entry.js  `r(907)})();`
 end
 ```
 
@@ -37,6 +38,8 @@ end
 - A line is one call, innermost first: the function as the browser named it, the
   script's address without its query string, the line and the column, the module that
   holds the call and the file to read, then the script's text at the call.
+- The file is named under its tree, by the tree's short id. The `tree ...: files in`
+  line above the stacks gives that tree's directory, once.
 - The innermost call is often a library's request helper, such as a `fetch` wrapper or
   axios. The site's own code is further out.
 - An endpoint's trace shows the 8 innermost calls of a stack. A longer stack ends in
@@ -74,8 +77,9 @@ end
 
 ## Read the module
 
-Open the file the line names, with your own tools, and find the text shown. Work
-outward through the stack: which call builds the address, the body and the headers.
+Open the file the line names, in its tree's directory, with your own tools, and find
+the text shown. Work outward through the stack: which call builds the address, the
+body and the headers.
 Names in the module are Wakaru's guesses. What a function does is your reading, not a
 fact the ledger checked. Say so when you report it.
 

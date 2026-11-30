@@ -1842,9 +1842,26 @@ impl Scripts {
         Ok(scripts)
     }
 
+    /// The directory of each tree whose files are there, once: a row names its file
+    /// under it as `<tree's short id>/<module path>`.
+    fn files(&self) -> String {
+        let mut out = String::new();
+        for (id, _, dir) in self.trees.values() {
+            if let Some(dir) = dir {
+                let _ = writeln!(
+                    out,
+                    "tree {}: files in {}",
+                    short(id.as_str()),
+                    dir.display()
+                );
+            }
+        }
+        out
+    }
+
     /// One call, on one line: its function, where it is in its script, the module that
-    /// holds it with the file to read, or what is missing and the call that adds it,
-    /// and the script's text at the call.
+    /// holds it with its file (under the directory [`Self::files`] gives its tree), or
+    /// what is missing and the call that adds it, and the script's text at the call.
     fn row(&self, record: &Session, frame: &Frame) -> String {
         let place = record.place(
             frame,
@@ -1903,7 +1920,7 @@ impl Scripts {
             Place::Module(script, at, path) => {
                 let path = cut(path.as_str(), SHOWN_ENDPOINT);
                 let found = match tree(script) {
-                    Some((_, _, Some(dir))) => format!("{path} in {}", dir.join(&path).display()),
+                    Some((id, _, Some(_))) => format!("{path} in {}/{path}", short(id.as_str())),
                     _ => format!(
                         "{path}, whose files are gone: {} lays them out again",
                         wakaru(script)
@@ -2016,6 +2033,7 @@ fn trace(
         .map(|(n, traced)| (traced, if n == 0 { skip } else { 0 }))
         .collect();
     let scripts = Scripts::load(store, ledger, &sessions, &page, calls)?;
+    out.push_str(&scripts.files());
     for (rank, &(traced, skipped)) in (from + 1..).zip(&page) {
         let (id, record) = &sessions[traced.session];
         let _ = writeln!(
