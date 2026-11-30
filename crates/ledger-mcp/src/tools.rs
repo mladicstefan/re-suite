@@ -1745,7 +1745,10 @@ fn traced(
             return Err(reject(
                 "evidence_not_a_capture",
                 subject,
-                "about=trace with an id traces one captured exchange, and this is not one.",
+                format!(
+                    "about=trace with an id traces one captured exchange, and this is not one: it is {}.",
+                    what_is(ledger, id)
+                ),
                 "Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.",
             ));
         }

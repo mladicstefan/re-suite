@@ -35,7 +35,7 @@ end
 next: read the module of the innermost call that is the site's own code, not a library's, then propose sent_from with that script and module and all_captures=true; a call in no module is in the script, at the text shown
 
 ask about=trace subject=25d78e4f6ca7
-evidence_not_a_capture [25d78e4f6ca7]: about=trace with an id traces one captured exchange, and this is not one. Next: Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.
+evidence_not_a_capture [25d78e4f6ca7]: about=trace with an id traces one captured exchange, and this is not one: it is `source_tree` evidence, made by wakaru 1.17.0 from evidence 0dec331f5566. Next: Give an http_exchange's id, or an endpoint such as `GET api.example.com/users/{id}`.
 
 ask about=trace subject=/api/cart/{id}
 endpoint_malformed [/api/cart/{id}]: an endpoint is written `METHOD [host]/path`, like `GET api.example.com/users/{id}`. Next: Write the subject as an endpoint and ask again.
