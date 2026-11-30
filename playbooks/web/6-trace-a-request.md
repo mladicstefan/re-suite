@@ -39,6 +39,11 @@ end
   holds the call and the file to read, then the script's text at the call.
 - The innermost call is often a library's request helper, such as a `fetch` wrapper or
   axios. The site's own code is further out.
+- An endpoint's trace shows the 8 innermost calls of a stack. A longer stack ends in
+  `and 9 calls further out: ask about=trace subject=<capture id> for the whole stack`.
+  Make that call to read the rest. One capture's trace shows up to 32 calls of each
+  stack, all that a browser capture keeps. Past that, its line says which `after` to
+  ask again with.
 - The file is the module made readable, so its lines and columns are not the script's.
   Find the call in it by the text shown.
 - In minified code a function's name is the minifier's (`o`, `s`), and a module's

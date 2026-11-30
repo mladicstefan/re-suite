@@ -18,7 +18,9 @@ use ledger_checkers::{
 use ledger_core::changes::{Endpoints, Modules, ScriptChange, Side, Sockets, Version, compare};
 use ledger_core::code_facts::{named_in, uncaptured};
 use ledger_core::flow;
-use ledger_core::session::{Direction, Frame, Module, Place, Script, Sent, Socket, SourceMap};
+use ledger_core::session::{
+    Direction, Frame, MAX_STACK, Module, Place, Script, Sent, Socket, SourceMap,
+};
 use ledger_core::source_tree::{ModulePath, Split};
 use ledger_core::traffic::{self, Indexed};
 use ledger_core::{
@@ -38,7 +40,8 @@ pub const PAGE: usize = 50;
 const SHORT: usize = 12;
 /// Stacks on a page of `ask about=trace`; each takes a line per call.
 const STACKS: usize = 5;
-/// Calls of a stack shown, innermost first, before the rest are counted.
+/// Calls of a stack an endpoint's trace shows, innermost first, before the rest are
+/// counted and the trace of one of its captures is named for them.
 const CALLS: usize = 8;
 /// Characters of a script shown where a call is: a module is laid out anew, so this is
 /// how the call is found in it.
@@ -1729,13 +1732,13 @@ struct Traced<'s> {
     requests: usize,
 }
 
-/// The captures `subject` names, by id, and how the reply calls them: the captures of
-/// an endpoint, or the one capture whose id it is.
+/// The captures `subject` names, by id, how the reply calls them, and whether they are
+/// one capture: the captures of an endpoint, or the one capture whose id it is.
 fn traced(
     store: &Store,
     ledger: &Ledger,
     subject: &str,
-) -> Result<(BTreeSet<String>, String), Rejection> {
+) -> Result<(BTreeSet<String>, String, bool), Rejection> {
     if subject.bytes().all(|b| b.is_ascii_hexdigit()) {
         let id = only(ledger.evidence_starting(subject), subject, unknown_evidence)?;
         if ledger.evidence_kind(id) != Some(EvidenceKind::HttpExchange) {
@@ -1747,7 +1750,7 @@ fn traced(
             ));
         }
         let title = format!("capture {}", short(id.as_str()));
-        return Ok((BTreeSet::from([id.to_string()]), title));
+        return Ok((BTreeSet::from([id.to_string()]), title, true));
     }
     let endpoint = Endpoint::parse(subject).map_err(|why| {
         reject(
@@ -1759,7 +1762,7 @@ fn traced(
     })?;
     let found = captures_where(store, ledger, &endpoint, None, |e| endpoint.matches(e))?;
     let title = format!("`{}`", cut(subject, SHOWN_ENDPOINT));
-    Ok((found.into_iter().collect(), title))
+    Ok((found.into_iter().collect(), title, false))
 }
 
 /// Each distinct stack that sent a request of `wanted`, most requests first, and the
@@ -1803,13 +1806,14 @@ impl Scripts {
         store: &Store,
         ledger: &Ledger,
         sessions: &[(&EvidenceId, Session)],
-        page: &[&Traced<'_>],
+        page: &[(&Traced<'_>, usize)],
+        calls: usize,
     ) -> Result<Self, Rejection> {
         let recovered = recovered(ledger);
         let mut scripts = Self::default();
-        for traced in page {
+        for (traced, skipped) in page {
             let record = &sessions[traced.session].1;
-            for frame in traced.stack.iter().take(CALLS) {
+            for frame in traced.stack.iter().skip(*skipped).take(calls) {
                 for script in record.sources_at(&frame.script) {
                     if scripts.sources.contains_key(script) {
                         continue;
@@ -1928,6 +1932,42 @@ impl Scripts {
     }
 }
 
+/// Where a page of a trace starts, from `after`: past the stack it names by its first
+/// request, `<session>:<request>`, or inside that stack past the calls a page showed of
+/// it, `<session>:<request>:<calls>`. The stack's place in `order`, and the calls of it
+/// to leave out.
+fn trace_start(
+    order: &[Traced<'_>],
+    key: impl Fn(&Traced<'_>) -> String,
+    after: Option<&str>,
+) -> Result<(usize, usize), Rejection> {
+    let Some(text) = after else {
+        return Ok((0, 0));
+    };
+    let unknown = || {
+        reject(
+            "stack_unknown",
+            text,
+            "No stack of this trace has its first request there, or calls past that many.",
+            "Give `after` what a `more:` or `further out:` line of the previous page gives, or ask again without it.",
+        )
+    };
+    let (stack, shown) = match text.match_indices(':').nth(1) {
+        Some((at, _)) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    };
+    let at = order
+        .iter()
+        .position(|t| key(t) == stack)
+        .ok_or_else(unknown)?;
+    let Some(shown) = shown else {
+        return Ok((at + 1, 0));
+    };
+    let calls = order[at].stack.len();
+    let shown = shown.parse().ok().filter(|n| (1..calls).contains(n));
+    Ok((at, shown.ok_or_else(unknown)?))
+}
+
 /// Which code sent the captures `subject` names: each distinct stack the sessions
 /// recorded for them once, most requests first, each call placed in the module of its
 /// script's source tree, a page at a time.
@@ -1938,7 +1978,10 @@ fn trace(
     after: Option<&str>,
 ) -> Result<String, Rejection> {
     let ledger = &snapshot.ledger;
-    let (wanted, title) = traced(store, ledger, subject)?;
+    let (wanted, title, one) = traced(store, ledger, subject)?;
+    // An endpoint's trace shows each stack's innermost calls. One capture's shows as many
+    // as a browser capture keeps, so a stack it recorded comes whole, and pages the rest.
+    let calls = if one { MAX_STACK } else { CALLS };
     // A session that does not read records nothing.
     let sessions: Vec<(&EvidenceId, Session)> = (ledger.evidence_of(EvidenceKind::Session))
         .filter_map(|id| Some((id, session(store, id).ok()?)))
@@ -1951,17 +1994,7 @@ fn trace(
             t.request + 1
         )
     };
-    let from = match after {
-        None => 0,
-        Some(text) => order.iter().position(|t| key(t) == text).map(|at| at + 1).ok_or_else(|| {
-            reject(
-                "stack_unknown",
-                text,
-                "No stack of this trace has its first request there.",
-                "Give `after` what the `more:` line of the previous page gives, or ask again without it.",
-            )
-        })?,
-    };
+    let (from, skip) = trace_start(&order, key, after)?;
     let requests = order.iter().map(|t| t.requests).sum();
     let mut out = format!(
         "trace of {title}: {} with {}\n",
@@ -1975,9 +2008,12 @@ fn trace(
             counted(wanted.len(), "capture"),
         );
     }
-    let page: Vec<&Traced<'_>> = order.iter().skip(from).take(STACKS).collect();
-    let scripts = Scripts::load(store, ledger, &sessions, &page)?;
-    for (rank, traced) in (from + 1..).zip(&page) {
+    // Each stack of the page, with the calls of it an earlier page showed.
+    let page: Vec<(&Traced<'_>, usize)> = (order.iter().skip(from).take(STACKS).enumerate())
+        .map(|(n, traced)| (traced, if n == 0 { skip } else { 0 }))
+        .collect();
+    let scripts = Scripts::load(store, ledger, &sessions, &page, calls)?;
+    for (rank, &(traced, skipped)) in (from + 1..).zip(&page) {
         let (id, record) = &sessions[traced.session];
         let _ = writeln!(
             out,
@@ -1995,15 +2031,30 @@ fn trace(
         } else if traced.stack.is_empty() {
             out.push_str("  no call: the browser sent it for the page itself, as it sends the page, a tag in it or a redirect\n");
         }
-        for frame in traced.stack.iter().take(CALLS) {
+        if skipped > 0 {
+            let _ = writeln!(out, "  after {} nearer in", counted(skipped, "call"));
+        }
+        for frame in traced.stack.iter().skip(skipped).take(calls) {
             let _ = writeln!(out, "  {}", scripts.row(record, frame));
         }
-        if let Some(more) = traced.stack.len().checked_sub(CALLS).filter(|n| *n > 0) {
-            let _ = writeln!(out, "  and {} further out", counted(more, "call"));
+        let further = traced.stack.len().saturating_sub(skipped + calls);
+        if further > 0 {
+            let rest = if one {
+                format!("ask again with after={}:{}", key(traced), skipped + calls)
+            } else {
+                let capture = &record.exchanges()[traced.request].exchange;
+                let capture = short(capture.as_str());
+                format!("ask about=trace subject={capture} for the whole stack")
+            };
+            let _ = writeln!(
+                out,
+                "  and {} further out: {rest}",
+                counted(further, "call")
+            );
         }
     }
     match (page.last(), order.len() > from + STACKS) {
-        (Some(last), true) => {
+        (Some((last, _)), true) => {
             let _ = writeln!(out, "more: ask again with after={}", key(last));
         }
         (None, _) => out.push_str("nothing\n"),
@@ -4406,6 +4457,72 @@ mod tests {
         // The first page's last stack is the one at column 3: its first request is the 4th.
         assert!(more.ends_with(":4"), "{more}");
         assert!(rejected(trace(Some("0123abcd:1"))).starts_with("stack_unknown"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stack_an_endpoint_s_trace_cuts_is_whole_in_its_capture_s_and_paged_past_that() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let vendor = "https://shop.example/vendor.js";
+        let calls = |n: u32| -> Vec<(&str, u32, u32, &str)> {
+            (1..=n).map(|column| (vendor, 1, column, "f")).collect()
+        };
+        // One stack as long as a browser capture keeps, one longer, as only a session
+        // written another way holds.
+        let whole = u32::try_from(MAX_STACK)?;
+        let store = with_session(
+            dir.path(),
+            &[
+                rmcp::serde_json::json!({"script": {"address": vendor, "source": "a.post(\"/api/cart/\"+n)"}}),
+                sent(1, "https://shop.example/api/cart/1", &calls(whole)),
+                sent(2, "https://shop.example/api/cart/2", &calls(whole + 3)),
+            ],
+        )?;
+        let trace = |subject: &str, after: Option<&str>| {
+            let reply = ask(&store, About::Trace, None, Some(subject), after);
+            reply.map_err(|r| r.to_string())
+        };
+        let shown = |page: &str| page.lines().filter(|l| l.contains("/vendor.js:1:")).count();
+        let after = |line: &str, before: &str, ends: &str| {
+            let at = line.find(before).map(|at| at + before.len());
+            at.and_then(|at| line[at..].split(ends).next().map(str::to_owned))
+        };
+        let endpoint = trace("GET shop.example/api/cart/{id}", None)?;
+        assert_eq!(shown(&endpoint), 2 * CALLS, "{endpoint}");
+        let cut: Vec<String> = (endpoint.lines())
+            .filter_map(|l| {
+                after(
+                    l,
+                    "further out: ask about=trace subject=",
+                    " for the whole stack",
+                )
+            })
+            .collect();
+        assert_eq!(
+            cut.len(),
+            2,
+            "each cut stack names a capture to trace: {endpoint}"
+        );
+        let (whole, longer) = (trace(&cut[0], None)?, trace(&cut[1], None)?);
+        assert_eq!(shown(&whole), MAX_STACK, "{whole}");
+        assert!(!whole.contains("further out"), "{whole}");
+        assert_eq!(shown(&longer), MAX_STACK, "{longer}");
+        let rest = longer
+            .lines()
+            .find_map(|l| after(l, "ask again with after=", " "));
+        let rest = rest.ok_or("no way to the rest")?;
+        assert!(rest.ends_with(&format!(":{MAX_STACK}")), "{rest}");
+        let past = trace(&cut[1], Some(&rest))?;
+        assert_eq!(shown(&past), 3, "{past}");
+        assert!(
+            past.contains(&format!("\n  after {MAX_STACK} calls nearer in\n")),
+            "{past}"
+        );
+        assert!(past.contains("\nend\n"), "{past}");
+        let beyond = format!("{}:99", rest.rsplit_once(':').ok_or("no call count")?.0);
+        let refused = ask(&store, About::Trace, None, Some(&cut[1]), Some(&beyond));
+        assert!(rejected(refused).starts_with("stack_unknown"));
         Ok(())
     }
 

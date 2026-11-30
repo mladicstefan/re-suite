@@ -32,7 +32,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(30);
 /// The largest request or response body kept. The browser keeps none larger.
 pub(crate) const MAX_BODY: usize = 8 << 20;
 /// Calls kept per stack, counted from the innermost.
-const MAX_FRAMES: usize = 32;
+const MAX_FRAMES: usize = session::MAX_STACK;
 /// Bodies and sources stop being read once this much is held, so the file stays
 /// under what the ledger reads.
 pub(crate) const BUDGET: usize = Session::MAX_CAPTURE / 4 * 3;

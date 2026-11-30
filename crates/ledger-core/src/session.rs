@@ -117,6 +117,10 @@ pub enum Place<'a> {
     Module(&'a EvidenceId, usize, &'a ModulePath),
 }
 
+/// The most calls of a stack a browser capture keeps, innermost first, the calls that
+/// scheduled them included. A session written another way may hold longer stacks.
+pub const MAX_STACK: usize = 32;
+
 /// One request the session sent: in a [`Session`] the exchange is the id of its
 /// `http_exchange` evidence, in a capture file the exchange itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
