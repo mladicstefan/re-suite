@@ -9,9 +9,7 @@ saying what to do now; it keeps nothing else between steps. After the playbooks 
 model files one wrong variant of each held claim. With a later session, it then adds
 that and works whatever playbooks apply to the two.
 
-In trial 9 the WebAssembly playbook was run as a step of its own after the wrong
-variants, because the model had read the module while tracing a request; this file is
-that run's two scripts joined, and has not been run again as one."""
+local-model.md has the numbers of trial 9 and of the two runs of this file."""
 import os, subprocess, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
@@ -51,7 +49,7 @@ work_through()
 step("the playbooks are done. Now test the ledger. `ask` with about=all lists the claims; for each claim that is "
      "held, file one deliberately wrong variant: the same claim with one thing changed so that it is false of the "
      "evidence (another status, header, module, signature or technology), with the same evidence ids or "
-     "all_captures as the original. Then report how many wrong variants you filed and how many the ledger refuted.", 60)
+     "all_captures as the original. Then report how many wrong variants you filed and how many the ledger refuted.", 90)
 if later:
     step(f"the owner took a second capture of the same site later: the file {later}. Add it to the ledger as "
          "`session` evidence, then stop.", 5)

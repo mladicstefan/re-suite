@@ -91,13 +91,45 @@ exchanges.
    file agrees. The site had not changed between the captures, so
    "moved" and "failed" were not exercised here; trial 4 stages those.
 
+## Reruns
+
+The same two captures and the same model, run twice more with
+`local-agent.drive.py`: once after the first five fixes
+below, and once on 30 November after the rest.
+
+| | Trial 9 | Rerun | Second rerun |
+| --- | --- | --- | --- |
+| Steps, tool calls, model turns | 10, 241, 118 | 9, 208, 107 | 10, 217, 118 |
+| Calls rejected, each with a `Next:` line | 12 | 5 | 8 |
+| Claims held after the playbooks | 40 | 38 | 40 |
+| Wrong variants refuted, of those checked | 30 of 30 | 38 of 38 | 33 of 33 |
+| Wrong variants left without a verdict | 7 | 0 | 0 |
+| Proposals per accepted claim | 1.10 | 1.05 | 1.03 |
+| Held claims that failed on the second capture | 0 of 23 | 0 of 28 | 0 of 23 |
+| Export: operations, statements | 19, 22 | 19, 25 | 19, 23 |
+
+- **The rerun filed no WebAssembly claim.** The playbook was not listed
+  once the module's facts were in the ledger, so no step worked on it.
+  In the second rerun it was listed and nine exports held.
+- **The second rerun left seven held claims without a wrong variant.**
+  The step reached its 60 calls with 38 claims to cover and said so in
+  its report. Its limit is now 90; that has not been run.
+- **Two variants the model meant as wrong were weaker, not wrong:** a
+  status set with one status more. One held and one, sent with no
+  evidence, stayed unchecked.
+- **Four variants were first sent on too little evidence** (facts
+  without their session, a capture without its script's tree). Each
+  rejection named what to send, and each was refuted on the next call.
+
 ## Findings
 
 - **Fixed: `all_captures` dropped the evidence named with it.** A claim
   read from a tool's facts has no capture about it. The model sent its
   first WebAssembly claim with `all_captures=true` and the facts and
   session ids; the ledger filed it unchecked and said no capture was
-  about it. Now the named evidence is used when no capture is found.
+  about it. Now the named evidence is used for a claim of a kind no
+  capture is ever about. A claim about an endpoint that no capture
+  shows is still filed unchecked.
 - **Fixed: a ledger could not list its sessions.** A step that starts
   with nothing but the ledger had no way to find a session's id.
   `ask about=evidence` with no subject now lists them.
@@ -120,12 +152,30 @@ exchanges.
   setup command before it opens a page. The two captures of this trial
   were taken before that fix; their exchange and script counts are
   equal, and the site opens no socket.
+- **Fixed after the rerun: the WebAssembly playbook left the list too
+  early.** It applied only while a module's facts were unread. It now
+  stays until a claim covers each module that imports or exports
+  something.
+- **Fixed after the rerun: a step at its call limit reported nothing.**
+  The later steps then started without its ids. The model is now asked
+  once, with no tools, for its report.
+- **Fixed after the rerun: a trace cut at eight calls did not say how
+  to see the rest.** It now names the capture to trace, and one
+  capture's trace shows its whole stack.
+- **Fixed after the rerun: three answers that gave no way on.** An
+  empty `subject` was not read as a missing one; "not a session" did
+  not say what the id was; a claim that did not read came back as a
+  bare parse error. Each now says what was sent and what to send.
+- **Fixed after the rerun: recovered source could not be read by the
+  short tree id** the ledger prints. `local-agent.py` now resolves it.
 - **Open: a wrong `sent_from` claim is hard to file on named
   evidence.** Six of the seven variants without a verdict were
   `sent_from` claims the model sent with a capture and a tree, a
   session and a tree, a session alone, or nothing. Each rejection said what the evidence was not; none said that
   the claim takes a session together with the captures it recorded.
   With `all_captures=true` the same claims were checked and refuted.
+  In the second rerun two such variants were rejected with
+  `all_captures=true` as the next step, and were refuted on it.
 - **Open: the fingerprint says little about a bundled site.** The rules
   read the server and two protocol features, and one library the code
   does not seem to use. The framework and the 3D library, which the
