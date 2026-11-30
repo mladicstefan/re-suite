@@ -31,8 +31,8 @@ struct ProposeArgs {
     #[serde(default)]
     evidence: Vec<String>,
     /// For a web claim: replay it against every capture in the ledger that it is
-    /// about, instead of listing them in `evidence`. When no capture is about the
-    /// claim, as for one read from a tool's facts, `evidence` is used.
+    /// about, instead of listing them in `evidence`. A claim of a kind no capture is
+    /// about, such as one read from a tool's facts, is replayed on `evidence` instead.
     #[serde(default)]
     all_captures: bool,
 }

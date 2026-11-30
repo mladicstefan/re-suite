@@ -512,8 +512,9 @@ pub fn propose(store: &Store, mut claim: Claim, evidence: &[String]) -> Result<S
 /// capture of another status cannot get in by mistake. For claims about snapshots,
 /// which are not indexed by what they show, it files the claim unchecked.
 ///
-/// When no capture is about the claim, it is replayed on the evidence `named`: a claim
-/// read from a tool's facts names no endpoint, or one no capture shows.
+/// A claim of a kind no capture or socket is ever about, such as one read from a
+/// tool's facts, is replayed on the evidence `named` instead. A web claim that no
+/// capture in this ledger is about is filed unchecked, whatever is named.
 ///
 /// # Errors
 /// As [`propose`].
@@ -555,7 +556,9 @@ pub fn propose_on_all(store: &Store, claim: Claim, named: &[String]) -> Result<S
         }
     }
     let found = about.len();
-    if found == 0 && !named.is_empty() {
+    let never_about = endpoints_of(&claim.kind).next().is_none()
+        && !matches!(claim.kind, ClaimKind::MessageSchema(_));
+    if never_about && !named.is_empty() {
         return propose(store, claim, named);
     }
     match &claim.kind {
@@ -4880,6 +4883,21 @@ mod tests {
         assert!(
             named.contains("\nheld ") && !named.contains("no capture"),
             "{named}"
+        );
+        // A web claim that no capture is about is not checked on what is named instead.
+        let nowhere = Claim {
+            kind: ClaimKind::StatusSet(ledger_core::StatusSet {
+                endpoint: "GET shop.example/nowhere".into(),
+                statuses: [200].into(),
+            }),
+            premises: BTreeSet::new(),
+        };
+        let unchecked = propose_on_all(&store, nowhere, &[session.to_string()]);
+        let unchecked = unchecked.map_err(|r| r.to_string())?;
+        assert!(
+            unchecked.contains("\nunchecked ")
+                && unchecked.ends_with("\nno capture in this ledger is about this claim"),
+            "{unchecked}"
         );
         let written = dir.path().join("facts.json");
         std::fs::write(
