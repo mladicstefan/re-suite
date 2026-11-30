@@ -1513,4 +1513,119 @@ load().then(load).then(({instance}) => fetch("/api/total?cents=" + instance.expo
         );
         Ok(())
     }
+
+    /// The protocol as a stand-in for Chromium speaks it.
+    type Tab = tungstenite::WebSocket<TcpStream>;
+
+    /// A stand-in for Chromium: a script that writes into the profile it is given that
+    /// it listens on `port`, as Chromium does, then waits to be stopped.
+    fn stand_in(dir: &std::path::Path, port: u16) -> anyhow::Result<PathBuf> {
+        let sh = PathBuf::from(
+            std::env::var_os("LEDGER_TEST_SH")
+                .context("`LEDGER_TEST_SH` is not set: run the tests inside `nix develop`")?,
+        );
+        let script = dir.join("chromium");
+        let file = r#""${1#--user-data-dir=}/DevToolsActivePort""#;
+        let says = format!("printf '{port}\\n/devtools/browser/stand-in\\n' > {file}");
+        std::fs::write(
+            &script,
+            format!("#!{}\n{says}\nexec sleep 60\n", sh.display()),
+        )?;
+        // The shell's own mode makes the script runnable without naming a system's modes.
+        std::fs::set_permissions(&script, std::fs::metadata(&sh)?.permissions())?;
+        Ok(script)
+    }
+
+    fn say(tab: &mut Tab, message: &Value) -> anyhow::Result<()> {
+        Ok(tab.send(tungstenite::Message::text(message.to_string()))?)
+    }
+
+    /// The next command the capture sent: its id, method and parameters.
+    fn command(tab: &mut Tab) -> anyhow::Result<(u64, String, Value)> {
+        let mut command: Value = serde_json::from_str(tab.read()?.to_text()?)?;
+        let id = command["id"].as_u64().context("a command with no id")?;
+        let method = command["method"].as_str().unwrap_or_default().to_owned();
+        Ok((id, method, command["params"].take()))
+    }
+
+    /// Asks the capture to approve a request of the tab, and returns the commands it
+    /// sent before it did: all it sent before it read the request.
+    fn probe(tab: &mut Tab, request: &str) -> anyhow::Result<Vec<(u64, String)>> {
+        let paused = json!({"requestId": request, "request": {"url": "http://shop.example/probe"}});
+        say(
+            tab,
+            &json!({"method": "Fetch.requestPaused", "sessionId": "tab", "params": paused}),
+        )?;
+        let mut sent = Vec::new();
+        loop {
+            let (id, method, params) = command(tab)?;
+            if params["requestId"] == request {
+                return Ok(sent);
+            }
+            sent.push((id, method));
+        }
+    }
+
+    /// Chromium carries a tab's settings to the process a navigation starts only once
+    /// the tab has answered them. A stand-in holds back its answer to one, and is sent
+    /// no page to open until it gives it.
+    #[test]
+    fn a_page_is_opened_only_once_its_tab_has_answered_every_setup_command() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let dir = tempfile::tempdir()?;
+        let chromium = stand_in(dir.path(), listener.local_addr()?.port())?;
+        let args = Args {
+            hosts: vec!["shop.example".into()],
+            headed: false,
+            out: dir.path().join("shop.session"),
+            addresses: vec!["http://shop.example/".into()],
+        };
+        let capturing = std::thread::spawn(move || {
+            capture(&args, Some(|_: &str| Ok(())), Some(chromium.into()))
+        });
+        let (stream, _) = listener.accept()?;
+        // A capture that stops talking fails the test instead of hanging it.
+        stream.set_read_timeout(Some(ANSWER_LIMIT))?;
+        let mut tab = tungstenite::accept(stream).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let answer =
+            |tab: &mut Tab, id: u64, result: Value| say(tab, &json!({"id": id, "result": result}));
+        // `Browser.getVersion`, then `Target.setAutoAttach`.
+        for result in [json!({"product": "HeadlessChrome/0"}), json!({})] {
+            let (id, ..) = command(&mut tab)?;
+            answer(&mut tab, id, result)?;
+        }
+        let target = json!({"targetId": "t", "type": "page", "url": "about:blank"});
+        let attached = json!({"sessionId": "tab", "targetInfo": target});
+        say(
+            &mut tab,
+            &json!({"method": "Target.attachedToTarget", "params": attached}),
+        )?;
+        let mut held = None;
+        for (id, method) in probe(&mut tab, "setup")? {
+            if method == "Page.enable" {
+                held = Some(id);
+            } else {
+                answer(&mut tab, id, json!({}))?;
+            }
+        }
+        let held = held.context("the tab was not asked to report its page's events")?;
+        let navigate = |sent: &[(u64, String)]| sent.iter().any(|(_, m)| m == "Page.navigate");
+        let sent = probe(&mut tab, "unanswered")?;
+        assert!(
+            !navigate(&sent),
+            "a page was opened in a tab not set up: {sent:?}"
+        );
+        answer(&mut tab, held, json!({}))?;
+        let (_, method, params) = command(&mut tab)?;
+        assert_eq!(
+            (method.as_str(), &params["url"]),
+            ("Page.navigate", &json!("http://shop.example/"))
+        );
+        drop(tab);
+        let ended = capturing
+            .join()
+            .map_err(|_| anyhow::anyhow!("the capture panicked"))?;
+        assert!(ended.is_err(), "the capture went on without its browser");
+        Ok(())
+    }
 }
