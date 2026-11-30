@@ -24,3 +24,4 @@ insta = "1.49.0"
 jsonschema = { version = "0.63.1", default-features = false }
 ledger-cli = { path = "../ledger-cli" }
 tempfile = "3.27.0"
+tungstenite = "0.30.0"
